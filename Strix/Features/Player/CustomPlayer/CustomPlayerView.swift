@@ -50,6 +50,11 @@ struct CustomPlayerView: View {
     @State private var adjustHUD: AdjustHUD? = nil
     /// システム音量コントローラ（非表示 MPVolumeView 経由）
     @State private var volumeController = SystemVolumeController()
+    /// 非表示 MPVolumeView を置いているか。置いている間は物理ボタンの標準音量 HUD が出ないため、
+    /// 右側の縦ドラッグで音量を変えている間だけ true にする
+    @State private var isVolumeHostMounted = false
+    /// MPVolumeView を外す遅延タスクのトークン
+    @State private var volumeHostUnmountID: UUID? = nil
     /// 縦ドラッグ開始時の音量（右側ドラッグ用）
     @State private var dragStartVolume: Float? = nil
     /// 縦ドラッグ開始時の明るさ（左側ドラッグ用）
@@ -111,9 +116,12 @@ struct CustomPlayerView: View {
             }
 
             // MARK: システム音量制御用の非表示 MPVolumeView
-            SystemVolumeHost(controller: volumeController)
-                .frame(width: 0, height: 0)
-                .allowsHitTesting(false)
+            // 右側の縦ドラッグ中だけ置く（常に置くと物理ボタンの標準音量 HUD が出なくなる）
+            if isVolumeHostMounted {
+                SystemVolumeHost(controller: volumeController)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            }
         }
         .environment(controller)
         .onAppear { setup() }
@@ -211,6 +219,9 @@ struct CustomPlayerView: View {
                     let start = dragStartVolume ?? volumeController.currentVolume
                     if dragStartVolume == nil { dragStartVolume = start }
                     let newValue = min(max(Double(start) + delta, 0), 1)
+                    // MPVolumeView を置いてから音量を書く。置いた直後でスライダーが無い間は
+                    // コントローラが値を保持し、揃った時点で反映する
+                    mountVolumeHost()
                     volumeController.setVolume(Float(newValue))
                     showAdjustHUD(kind: .volume, value: newValue)
                 } else {
@@ -225,7 +236,33 @@ struct CustomPlayerView: View {
                 dragStartVolume = nil
                 dragStartBrightness = nil
                 scheduleAdjustHUDDismiss()
+                if isVolumeHostMounted {
+                    scheduleVolumeHostUnmount()
+                }
             }
+    }
+
+    /// 音量ドラッグ用に MPVolumeView を置く（外す予定があれば取り消す）
+    private func mountVolumeHost() {
+        volumeHostUnmountID = nil
+        if !isVolumeHostMounted {
+            isVolumeHostMounted = true
+        }
+    }
+
+    /// ドラッグ終了後に MPVolumeView を外し、物理ボタンで標準音量 HUD が出る状態に戻す。
+    /// 最後に書いた音量の反映より先に外すと標準 HUD が出てしまうことがあるため、少し待ってから外す
+    private func scheduleVolumeHostUnmount() {
+        let token = UUID()
+        volumeHostUnmountID = token
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            await MainActor.run {
+                guard volumeHostUnmountID == token else { return }
+                isVolumeHostMounted = false
+                volumeHostUnmountID = nil
+            }
+        }
     }
 
     /// HUD を更新表示する

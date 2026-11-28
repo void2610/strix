@@ -3543,3 +3543,35 @@ struct FrameTickerTests {
         #expect(FrameTicker.easedProgress(elapsed: 0.125, duration: 0.25) > 0.5)
     }
 }
+
+// MARK: - SystemVolumeController ユニットテスト
+
+@MainActor
+struct SystemVolumeControllerTests {
+
+    @Test func setVolumeKeepsClampedValueUntilSliderIsReady() {
+        let controller = SystemVolumeController()
+        controller.setVolume(1.5)
+        #expect(controller.pendingVolume == 1)
+        controller.setVolume(-0.2)
+        #expect(controller.pendingVolume == 0)
+    }
+
+    @Test func pendingVolumeIsNotAppliedBeforeViewIsInWindow() {
+        let controller = SystemVolumeController()
+        let view = ObservedVolumeView(frame: .zero)
+        controller.attach(view)
+        controller.setVolume(0.4)
+        // ウィンドウに入る前は書かず、値を保持したままにする
+        #expect(controller.pendingVolume == 0.4)
+    }
+
+    @Test func detachClearsPendingVolume() {
+        let controller = SystemVolumeController()
+        let view = ObservedVolumeView(frame: .zero)
+        controller.attach(view)
+        controller.setVolume(0.7)
+        controller.detach(view)
+        #expect(controller.pendingVolume == nil)
+    }
+}

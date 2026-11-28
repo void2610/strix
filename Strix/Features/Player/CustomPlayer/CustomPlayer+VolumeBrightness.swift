@@ -13,13 +13,30 @@ import AVFoundation
 
 /// システム音量を読み書きする。AVAudioSession.outputVolume は読み取り専用のため、
 /// 非表示の MPVolumeView 内の UISlider を介して音量を設定する（iOS 標準の手法）。
+///
+/// MPVolumeView がビュー階層にある間は、物理ボタンを押しても iOS 標準の音量 HUD が出なくなる。
+/// そのため MPVolumeView（SystemVolumeHost）は右側の縦ドラッグで音量を変えている間だけ配置し、
+/// それ以外のときは外して標準 HUD が出るようにする。
 @MainActor
 final class SystemVolumeController {
     private weak var volumeView: MPVolumeView?
 
+    /// スライダーが使えるようになるまで保持する、最後に要求された音量。
+    /// MPVolumeView を置いた直後は UISlider がまだ subviews に無いことがあるため、
+    /// ドラッグ最初の値を捨てずに、スライダーが揃った時点で反映する。
+    private(set) var pendingVolume: Float?
+
     /// SystemVolumeHost（UIViewRepresentable）から生成された MPVolumeView を紐付ける
     func attach(_ view: MPVolumeView) {
         volumeView = view
+        applyPendingVolume()
+    }
+
+    /// SystemVolumeHost がビュー階層から外れたときに紐付けを解除する
+    func detach(_ view: MPVolumeView) {
+        guard volumeView === view else { return }
+        volumeView = nil
+        pendingVolume = nil
     }
 
     private var slider: UISlider? {
@@ -31,31 +48,80 @@ final class SystemVolumeController {
         AVAudioSession.sharedInstance().outputVolume
     }
 
-    /// システム音量を設定する（0...1 にクランプ）
+    /// システム音量を設定する（0...1 にクランプ）。
+    /// スライダーがまだ無ければ値を保持し、揃ったときに反映する。
     func setVolume(_ value: Float) {
-        let clamped = min(max(value, 0), 1)
-        // MPVolumeView の UISlider は次の runloop で subviews に揃うことがあるため、実行時に都度取得する
+        pendingVolume = min(max(value, 0), 1)
+        applyPendingVolume()
+        guard pendingVolume != nil else { return }
+        // UISlider は次の runloop で subviews に揃うことがあるため、もう一度試す
         Task { @MainActor in
-            self.slider?.value = clamped
+            self.applyPendingVolume()
         }
+    }
+
+    /// 保持している音量を、スライダーが使える状態なら反映する。
+    /// MPVolumeView がウィンドウに入る前に書くと標準 HUD を抑止できないため、ウィンドウ内にあるときだけ書く。
+    func applyPendingVolume() {
+        guard let value = pendingVolume,
+              volumeView?.window != nil,
+              let slider else { return }
+        slider.value = value
+        pendingVolume = nil
+    }
+}
+
+/// サブビューの追加やウィンドウへの配置を SystemVolumeController に知らせる MPVolumeView。
+/// UISlider が揃った時点で、保持している音量を反映するために使う。
+final class ObservedVolumeView: MPVolumeView {
+    var onSubviewsChange: (@MainActor () -> Void)?
+
+    override func didAddSubview(_ subview: UIView) {
+        super.didAddSubview(subview)
+        onSubviewsChange?()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onSubviewsChange?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onSubviewsChange?()
     }
 }
 
 /// 音量制御用の MPVolumeView を画面外に配置する隠しビュー。
-/// スライダーを操作可能にするには MPVolumeView がビュー階層に存在する必要があるため配置する。
+/// スライダーを操作可能にするには MPVolumeView がビュー階層に存在する必要がある。
+/// ただし置いている間は物理ボタンの標準音量 HUD も出なくなるため、右側の縦ドラッグ中だけ配置する。
 struct SystemVolumeHost: UIViewRepresentable {
     let controller: SystemVolumeController
 
-    func makeUIView(context: Context) -> MPVolumeView {
-        // 画面外に配置し、標準の音量 HUD（システムの音量表示）を出さないようにする
-        let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+    func makeUIView(context: Context) -> ObservedVolumeView {
+        // 画面外に配置する。ビュー階層にある間は標準の音量 HUD が出ないため、
+        // ドラッグ中はアプリ自身の HUD（AdjustHUDView）だけが表示される
+        let view = ObservedVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
         view.alpha = 0.0001
         view.isUserInteractionEnabled = false
+        view.onSubviewsChange = { [weak controller] in
+            controller?.applyPendingVolume()
+        }
         controller.attach(view)
         return view
     }
 
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+    func updateUIView(_ uiView: ObservedVolumeView, context: Context) {}
+
+    /// dismantleUIView から紐付けを解除できるよう、コントローラを Coordinator として持たせる
+    func makeCoordinator() -> SystemVolumeController {
+        controller
+    }
+
+    static func dismantleUIView(_ uiView: ObservedVolumeView, coordinator: SystemVolumeController) {
+        uiView.onSubviewsChange = nil
+        coordinator.detach(uiView)
+    }
 }
 
 // MARK: - 音量/明るさ HUD モデル
