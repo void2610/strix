@@ -3574,4 +3574,17 @@ struct SystemVolumeControllerTests {
         controller.detach(view)
         #expect(controller.pendingVolume == nil)
     }
+
+    @Test func hideForSystemHUDHidesViewAndDropsPendingVolume() {
+        let controller = SystemVolumeController()
+        let view = ObservedVolumeView(frame: .zero)
+        controller.attach(view)
+        controller.setVolume(0.3)
+        controller.hideForSystemHUD()
+        #expect(view.isHidden)
+        #expect(controller.pendingVolume == nil)
+        // ドラッグを再開したら戻す
+        controller.showForDragging()
+        #expect(!view.isHidden)
+    }
 }

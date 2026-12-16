@@ -263,18 +263,22 @@ struct CustomPlayerView: View {
         }
     }
 
-    /// MPVolumeView をすぐ外す（全画面を抜けたとき・画面が消えるとき用）
+    /// MPVolumeView を待たずに外す（全画面を抜けたとき・画面が消えるとき用）。
+    /// 隠すのはすぐ行い、外すのは隠したことが iOS に伝わってからにする
     private func unmountVolumeHostNow() {
-        volumeHostUnmountID = nil
-        if isVolumeHostMounted {
-            isVolumeHostMounted = false
+        guard isVolumeHostMounted else {
+            volumeHostUnmountID = nil
+            return
         }
+        hideThenUnmountVolumeHost(after: .zero)
     }
 
-    /// 音量ドラッグ用に MPVolumeView を置く（外す予定があれば取り消す）
+    /// 音量ドラッグ用に MPVolumeView を置く（外す予定があれば取り消し、隠していれば戻す）
     private func mountVolumeHost() {
         volumeHostUnmountID = nil
-        if !isVolumeHostMounted {
+        if isVolumeHostMounted {
+            volumeController.showForDragging()
+        } else {
             isVolumeHostMounted = true
         }
     }
@@ -282,15 +286,25 @@ struct CustomPlayerView: View {
     /// ドラッグ終了後に MPVolumeView を外し、物理ボタンで標準音量 HUD が出る状態に戻す。
     /// 最後に書いた音量の反映より先に外すと標準 HUD が出てしまうことがあるため、少し待ってから外す
     private func scheduleVolumeHostUnmount() {
+        hideThenUnmountVolumeHost(after: .milliseconds(500))
+    }
+
+    /// delay 後に MPVolumeView をウィンドウ内で隠し、さらに少し待ってから外す。
+    /// いきなり外すと iOS がシーンの標準 HUD を止めたまま戻さないことがあるため、
+    /// 先に隠して「画面に無い」ことを伝える（SystemVolumeController の説明を参照）
+    private func hideThenUnmountVolumeHost(after delay: Duration) {
         let token = UUID()
         volumeHostUnmountID = token
-        Task {
-            try? await Task.sleep(for: .milliseconds(500))
-            await MainActor.run {
-                guard volumeHostUnmountID == token else { return }
-                isVolumeHostMounted = false
-                volumeHostUnmountID = nil
+        Task { @MainActor in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
             }
+            guard volumeHostUnmountID == token else { return }
+            volumeController.hideForSystemHUD()
+            try? await Task.sleep(for: .milliseconds(300))
+            guard volumeHostUnmountID == token else { return }
+            isVolumeHostMounted = false
+            volumeHostUnmountID = nil
         }
     }
 
@@ -712,7 +726,10 @@ struct CustomPlayerView: View {
 
     private func teardown() {
         removeObservers()
-        unmountVolumeHostNow()
+        // 画面ごと消えるので待たずに外す。外れる前に隠しておく
+        volumeHostUnmountID = nil
+        volumeController.hideForSystemHUD()
+        isVolumeHostMounted = false
     }
 
     /// 動画切替時や初回表示時に observer を貼り直す

@@ -15,12 +15,6 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           xcodebuild -version
           xcodebuild -list -project Strix.xcodeproj
-      - name: Build app (simulator)
-        run: |
-          set -o pipefail
-          xcodebuild -project Strix.xcodeproj -scheme Strix \
-            -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|warning: .*CustomPlayer|BUILD SUCCEEDED|BUILD FAILED"
       - name: Volume tests
         run: |
           set -o pipefail
@@ -30,4 +24,4 @@ jobs:
             -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO \
             '-only-testing:StrixTests/SystemVolumeControllerTests' 2>&1 | tee test.log | grep -E "passed|failed|error:|TEST SUCCEEDED|TEST FAILED|Executed"
       - if: failure()
-        run: tail -200 build.log test.log 2>/dev/null || true
+        run: grep -E 'error:' test.log | head -50; tail -150 test.log 2>/dev/null || true

@@ -17,6 +17,12 @@ import AVFoundation
 /// MPVolumeView がビュー階層にある間は、物理ボタンを押しても iOS 標準の音量 HUD が出なくなる。
 /// そのため MPVolumeView（SystemVolumeHost）は右側の縦ドラッグで音量を変えている間だけ配置し、
 /// それ以外のときは外して標準 HUD が出るようにする。
+///
+/// 外すときは、先にウィンドウ内で isHidden にしてから外す。iOS は MPVolumeView の中のスライダーを
+/// 「音量表示」として登録し、ウィンドウの属するシーンで標準 HUD を止める。ウィンドウから外れた瞬間は
+/// シーンを辿れないため、いきなり外すとシーンの HUD が止まったまま戻らないことがある（推測。
+/// MediaPlayer の逆アセンブルから。実機では未確認）。隠してシーンが分かるうちに「画面に無い」と
+/// 伝えることで、標準 HUD を確実に戻す。
 @MainActor
 final class SystemVolumeController {
     private weak var volumeView: MPVolumeView?
@@ -37,6 +43,17 @@ final class SystemVolumeController {
         guard volumeView === view else { return }
         volumeView = nil
         pendingVolume = nil
+    }
+
+    /// 標準 HUD を戻すため、MPVolumeView をウィンドウに置いたまま隠す（外す前に呼ぶ）
+    func hideForSystemHUD() {
+        pendingVolume = nil
+        volumeView?.isHidden = true
+    }
+
+    /// 音量ドラッグを再開するときに、隠していた MPVolumeView を戻す
+    func showForDragging() {
+        volumeView?.isHidden = false
     }
 
     private var slider: UISlider? {
@@ -120,6 +137,8 @@ struct SystemVolumeHost: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: ObservedVolumeView, coordinator: SystemVolumeController) {
         uiView.onSubviewsChange = nil
+        // 外れる前に隠しておく（通常は hideForSystemHUD で隠し済み。画面ごと閉じた場合の保険）
+        uiView.isHidden = true
         coordinator.detach(uiView)
     }
 }
