@@ -2,11 +2,11 @@
 name: build-check
 on:
   push:
-    branches: [fix/volume-hud-after-cancelled-drag]
+    branches: [ci/hud-diag]
 jobs:
   build:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Xcode
@@ -28,6 +28,6 @@ jobs:
           echo "simulator $UDID"
           xcodebuild test -project Strix.xcodeproj -scheme Strix \
             -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO \
-            '-only-testing:StrixTests/SystemVolumeControllerTests' 2>&1 | tee test.log | grep -E "passed|failed|error:|TEST SUCCEEDED|TEST FAILED|Executed"
+            '-only-testing:StrixTests/VolumeHUDDiagnosticTests' 2>&1 | tee test.log | grep -E "HUD|scene |app |----|passed|failed|error:|TEST SUCCEEDED|TEST FAILED|Executed" || true
       - if: failure()
         run: tail -200 build.log test.log 2>/dev/null || true
