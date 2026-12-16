@@ -128,8 +128,8 @@ struct VolumeHUDDiagnosticTests {
         await settle()
         HUDRecorder.mark("D removed")
 
-        let report = HUDRecorder.calls.joined(separator: "\n")
-        print("HUDDIAG-BEGIN\n\(report)\nHUDDIAG-END")
-        Issue.record(Comment(rawValue: "HUDDIAG\n" + report))
+        for (index, line) in HUDRecorder.calls.enumerated() {
+            Issue.record(Comment(rawValue: String(format: "HUDDIAG %02d %@", index, line)))
+        }
     }
 }

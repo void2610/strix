@@ -28,6 +28,7 @@ jobs:
           echo "simulator $UDID"
           xcodebuild test -project Strix.xcodeproj -scheme Strix \
             -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO \
-            '-only-testing:StrixTests/VolumeHUDDiagnosticTests' 2>&1 | tee test.log | grep -E "HUD|scene |app |----|passed|failed|error:|TEST SUCCEEDED|TEST FAILED|Executed" || true
+            '-only-testing:StrixTests/VolumeHUDDiagnosticTests' 2>&1 | tee test.log | grep -E "TEST SUCCEEDED|TEST FAILED" || true
+          grep -o "HUDDIAG [0-9][0-9] [^\"]*" test.log | sort -u
       - if: failure()
         run: tail -200 build.log test.log 2>/dev/null || true
