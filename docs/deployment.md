@@ -84,6 +84,26 @@ iOS 版と同じアプリターゲットを Mac Catalyst でビルドする（�
 - **Sandbox**: Mac では App Sandbox が有効なため、通信には `ENABLE_OUTGOING_NETWORK_CONNECTIONS`（`com.apple.security.network.client`）が必須。iOS では効かない設定なので iOS 版だけ見ていると欠落に気付かない
 - **Mac で無効な機能**: Live Activity（ActivityKit が Mac Catalyst で使えない。ウィジェット拡張は iOS のみ埋め込む）
 
+## TestFlight 配布（CI）
+
+`.github/workflows/testflight.yml` が main への push ごと（docs と .md だけの変更は除く）と手動実行で、iOS 版をアーカイブして TestFlight に上げる。
+
+- 前提: 有料の Apple Developer Program のチームと、App Store Connect に `void2610.Strix` のアプリが登録済みであること（今の Personal Team では TestFlight に出せない）
+- 署名: アーカイブは署名なしで作り、書き出し時に App Store Connect API キーでクラウド署名する。証明書やプロファイルを secrets に置かない
+- ビルド番号: `CURRENT_PROJECT_VERSION` を GitHub Actions の run 番号で上書きする（毎回一意になる）
+- secrets が揃っていないときはジョブを警告付きでスキップする
+
+### 必要な secrets（リポジトリの Settings → Secrets and variables → Actions）
+
+| 名前 | 中身 |
+|---|---|
+| `ASC_KEY_ID` | App Store Connect API キーの Key ID |
+| `ASC_ISSUER_ID` | 同じ画面の Issuer ID |
+| `ASC_KEY_P8_BASE64` | ダウンロードした `AuthKey_XXXX.p8` を `base64 -i AuthKey_XXXX.p8` した文字列 |
+| `APPLE_TEAM_ID` | 有料チームの Team ID（10 桁） |
+
+API キーは App Store Connect の「ユーザとアクセス → 統合 → App Store Connect API」で、クラウド署名を使えるよう Admin ロールで作る。
+
 ## テスト
 
 ```bash
