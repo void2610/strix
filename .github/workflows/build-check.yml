@@ -15,20 +15,21 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           xcodebuild -version
           xcodebuild -list -project Strix.xcodeproj
-      - name: Build app (simulator)
-        run: |
-          set -o pipefail
-          xcodebuild -project Strix.xcodeproj -scheme Strix \
-            -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|warning: .*CustomPlayer|BUILD SUCCEEDED|BUILD FAILED"
       - name: Volume tests
         run: |
           set -o pipefail
           UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print(next(x['udid'] for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')))")
           echo "simulator $UDID"
           xcodebuild test -project Strix.xcodeproj -scheme Strix \
-            -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO \
+            -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO -resultBundlePath R.xcresult \
             '-only-testing:StrixTests/VolumeHUDDiagnosticTests' 2>&1 | tee test.log | grep -E "TEST SUCCEEDED|TEST FAILED" || true
-          grep -o "HUDDIAG [0-9][0-9] [^\"]*" test.log | sort -u
+          ID=$(xcrun xcresulttool get test-results tests --path R.xcresult --format json | python3 -c "import json,sys
+          def walk(n):
+              if n.get('nodeType')=='Test Case': print(n['nodeIdentifier']); return
+              for c in n.get('children',[]): walk(c)
+          for n in json.load(sys.stdin)['testNodes']: walk(n)" | head -1)
+          echo "id $ID"
+          xcrun xcresulttool get test-results test-details --test-id "$ID" --path R.xcresult --format json > d.json
+          grep -o 'HUDDIAG [0-9][0-9] [^"]*' d.json | sort -u
       - if: failure()
         run: tail -200 build.log test.log 2>/dev/null || true
