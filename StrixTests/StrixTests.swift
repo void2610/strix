@@ -9,6 +9,7 @@ import Testing
 import Foundation
 import SwiftData
 import AVFoundation
+import UIKit
 import YouTubeKit
 @testable import Strix
 
