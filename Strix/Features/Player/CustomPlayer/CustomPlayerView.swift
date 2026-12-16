@@ -55,6 +55,12 @@ struct CustomPlayerView: View {
     @State private var isVolumeHostMounted = false
     /// MPVolumeView を外す遅延タスクのトークン
     @State private var volumeHostUnmountID: UUID? = nil
+    /// 縦ドラッグ（音量/明るさ調整）の最中か。
+    /// DragGesture の onEnded はドラッグが取り消されたとき（コントロールセンターを引き出した、
+    /// 全画面が解除された、ほかのジェスチャに奪われた など）には呼ばれない。
+    /// GestureState は終了でも取り消しでも初期値に戻るため、ドラッグの後始末はこれの変化で行う。
+    /// onEnded に頼ると、取り消し時に MPVolumeView が置かれたままになり、標準の音量 HUD が出なくなる
+    @GestureState private var isAdjustDragActive = false
     /// 縦ドラッグ開始時の音量（右側ドラッグ用）
     @State private var dragStartVolume: Float? = nil
     /// 縦ドラッグ開始時の明るさ（左側ドラッグ用）
@@ -126,6 +132,14 @@ struct CustomPlayerView: View {
         .environment(controller)
         .onAppear { setup() }
         .onDisappear { teardown() }
+        // ドラッグの終了・取り消しのどちらでも後始末する（onEnded は取り消し時に呼ばれない）
+        .onChange(of: isAdjustDragActive) { _, isActive in
+            if !isActive { finishAdjustDrag() }
+        }
+        // 全画面を抜けたら縦ドラッグは使えないため、MPVolumeView を残さない
+        .onChange(of: isFullScreen) { _, newValue in
+            if !newValue { unmountVolumeHostNow() }
+        }
         // AVPlayer? は Equatable ではないため、代わりに loadedVideoID で変化を検知する
         .onChange(of: vm.loadedVideoID) { _, _ in
             rebindObservers()
@@ -207,8 +221,12 @@ struct CustomPlayerView: View {
 
     /// 左側 = 明るさ、右側 = 音量。上へドラッグで増加、下へドラッグで減少。
     /// 画面の高さいっぱいのドラッグで 0→1 になるよう正規化する。
+    /// 後始末は onEnded ではなく isAdjustDragActive の変化（finishAdjustDrag）で行う。
     private func verticalAdjustDrag(side: SkipSide, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12)
+            .updating($isAdjustDragActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 // 縦方向が横方向より優勢な場合のみ調整とみなす（横スワイプの誤爆防止）
                 guard abs(value.translation.height) > abs(value.translation.width) else { return }
@@ -232,14 +250,25 @@ struct CustomPlayerView: View {
                     showAdjustHUD(kind: .brightness, value: Double(newValue))
                 }
             }
-            .onEnded { _ in
-                dragStartVolume = nil
-                dragStartBrightness = nil
-                scheduleAdjustHUDDismiss()
-                if isVolumeHostMounted {
-                    scheduleVolumeHostUnmount()
-                }
-            }
+    }
+
+    /// 縦ドラッグが終わった、または取り消されたときの後始末。
+    /// 開始値を捨て、自前の HUD を消す予定を入れ、MPVolumeView を外す予定を入れる
+    private func finishAdjustDrag() {
+        dragStartVolume = nil
+        dragStartBrightness = nil
+        scheduleAdjustHUDDismiss()
+        if isVolumeHostMounted {
+            scheduleVolumeHostUnmount()
+        }
+    }
+
+    /// MPVolumeView をすぐ外す（全画面を抜けたとき・画面が消えるとき用）
+    private func unmountVolumeHostNow() {
+        volumeHostUnmountID = nil
+        if isVolumeHostMounted {
+            isVolumeHostMounted = false
+        }
     }
 
     /// 音量ドラッグ用に MPVolumeView を置く（外す予定があれば取り消す）
@@ -683,6 +712,7 @@ struct CustomPlayerView: View {
 
     private func teardown() {
         removeObservers()
+        unmountVolumeHostNow()
     }
 
     /// 動画切替時や初回表示時に observer を貼り直す
