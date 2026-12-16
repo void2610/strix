@@ -9,14 +9,18 @@ jobs:
       - run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           ROOT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys;rs=[r for r in json.load(sys.stdin)['runtimes'] if 'iOS' in r['identifier']];print(rs[-1]['runtimeRoot'])")
-          MP="$ROOT/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer"
-          xcrun otool -arch arm64 -tV "$MP" > mp.s
-          body() { awk -v f="$1" 'index($0,f)==1 && /:$/ {p=1; print; next} p && /^[-+_].*:$/ {exit} p' mp.s | grep -E "objc_msgSend|bl\s|cbz|cbnz|tbz|tbnz|ret$|fcmp|ldr\s+d|b\.(lt|le|gt|ge|eq|ne|mi|pl)" | sed 's/^[0-9a-f]*\t//' | head -${2:-80}; }
-          for f in '-[MPVolumeSlider isOnScreenForVolumeDisplay]:' '-[MPVolumeSlider windowSceneForVolumeDisplay]:' '-[MPVolumeSlider didMoveToWindow]:' '-[MPVolumeSlider didMoveToSuperview]:' '-[MPVolumeSlider _setIsOffScreen:]:' '-[MPVolumeHUDController _updateVisibility]:' '-[MPVolumeHUDController removeVolumeDisplay:]:' '-[MPVolumeHUDController addVolumeDisplay:]:' '-[MPVolumeHUDController setUpDeallocHandlerForDisplay:]:' '___55-[MPVolumeHUDController setUpDeallocHandlerForDisplay:]_block_invoke:'; do
-            echo "########## $f"; body "$f" 60
-          done
-          echo "########## _updateVisibilityForVolumeDisplays"; body '-[MPVolumeHUDController _updateVisibilityForVolumeDisplays:inWindowScene:]:' 200
-          echo "########## callers of _setIsOffScreen"
-          awk '/^[-+_].*:$/{fn=$0} /_setIsOffScreen:/{print fn}' mp.s | sort | uniq -c
-          echo "########## callers of removeVolumeDisplay / addVolumeDisplay"
-          awk '/^[-+_].*:$/{fn=$0} /msgSend\$(removeVolumeDisplay|addVolumeDisplay):/{print fn}' mp.s | sort | uniq -c
+          echo "########## binaries mentioning HUD selectors"
+          find "$ROOT/System/Library/Frameworks" "$ROOT/System/Library/PrivateFrameworks" -type f -perm -u+x -size +20k 2>/dev/null | while read -r f; do
+            if grep -l -a -E "SystemVolumeHUDEnabled|VolumeHUDAssertion|prefersSystemVolumeHUDHidden|audioCategoriesDisablingVolumeHUD|registerView:inContext:|PrefersSystemVolumeHUDHidden" "$f" >/dev/null 2>&1; then echo "${f#$ROOT}"; fi
+          done | tee bins.txt
+          echo "########## callers per binary"
+          while read -r rel; do
+            f="$ROOT$rel"
+            xcrun otool -arch arm64 -tV "$f" 2>/dev/null > d.s || continue
+            echo "== $rel"
+            awk '/^[-+_].*:$/{fn=$0} /msgSend\$(.*SystemVolumeHUDEnabled|setPrefersSystemVolumeHUDHidden:|registerView:inContext:|unregisterView:inContext:|addVolumeDisplay:|_setSystemVolumeHUDEnabled)/{m=$0; sub(/.*msgSend\$/,"",m); print fn " -> " m}' d.s | sort | uniq -c | head -60
+          done < bins.txt
+          echo "########## AVKit PiP + volume"
+          AK="$ROOT/System/Library/Frameworks/AVKit.framework/AVKit"
+          xcrun otool -arch arm64 -tV "$AK" > ak.s
+          awk '/^[-+_].*:$/{fn=$0} /AVPlayerVolumeController|AVSystemVolumeController|AVVolumeHUDAssertion/{print fn}' ak.s | grep -i -E "pictureinpicture|pip|layer|volume" | sort | uniq -c | head -60
