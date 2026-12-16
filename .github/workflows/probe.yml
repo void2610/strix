@@ -9,22 +9,14 @@ jobs:
       - run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           ROOT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys;rs=[r for r in json.load(sys.stdin)['runtimes'] if 'iOS' in r['identifier']];print(rs[-1]['runtimeRoot'])")
-          F="$ROOT/System/Library/Frameworks"; P="$ROOT/System/Library/PrivateFrameworks"
-          callers() { # $1 binary, $2 regex of selector
-            xcrun otool -tV "$1" | awk -v pat="$2" '/^[-+]\[.*\]:$|^_.*:$/{fn=$0} $0 ~ pat {print fn}' | sort | uniq -c | head -40
-          }
-          echo "### callers of HUD selectors"
-          for b in "$F/MediaPlayer.framework/MediaPlayer" "$F/AVKit.framework/AVKit" "$P/AVFCore.framework/AVFCore" "$F/UIKit.framework/UIKit" "$P/UIKitCore.framework/UIKitCore" "$P/MediaExperience.framework/MediaExperience" "$F/WebKit.framework/WebKit" "$P/WebCore.framework/WebCore"; do
-            [ -f "$b" ] || { echo "missing $b"; continue; }
-            echo "== $(basename $b)"
-            callers "$b" 'addVolumeDisplay:|registerView:inContext:|_setSystemVolumeHUDEnabled|setSystemVolumeHUDEnabled|initWithSceneIdentifier:clientIdentifier:|setPrefersSystemVolumeHUDHidden:|getMPVolumeHUDControllerClass|MPVolumeHUDController'
+          MP="$ROOT/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer"
+          xcrun otool -arch arm64 -tV "$MP" > mp.s
+          body() { awk -v f="$1" 'index($0,f)==1 && /:$/ {p=1; print; next} p && /^[-+_].*:$/ {exit} p' mp.s | grep -E "objc_msgSend|bl\s|cbz|cbnz|tbz|tbnz|ret$|fcmp|ldr\s+d|b\.(lt|le|gt|ge|eq|ne|mi|pl)" | sed 's/^[0-9a-f]*\t//' | head -${2:-80}; }
+          for f in '-[MPVolumeSlider isOnScreenForVolumeDisplay]:' '-[MPVolumeSlider windowSceneForVolumeDisplay]:' '-[MPVolumeSlider didMoveToWindow]:' '-[MPVolumeSlider didMoveToSuperview]:' '-[MPVolumeSlider _setIsOffScreen:]:' '-[MPVolumeHUDController _updateVisibility]:' '-[MPVolumeHUDController removeVolumeDisplay:]:' '-[MPVolumeHUDController addVolumeDisplay:]:' '-[MPVolumeHUDController setUpDeallocHandlerForDisplay:]:' '___55-[MPVolumeHUDController setUpDeallocHandlerForDisplay:]_block_invoke:'; do
+            echo "########## $f"; body "$f" 60
           done
-          echo "### isOnScreenForVolumeDisplay impls"
-          xcrun nm -m "$F/MediaPlayer.framework/MediaPlayer" | grep -E "isOnScreenForVolumeDisplay|windowSceneForVolumeDisplay|volumeAudioCategory" | head
-          xcrun nm -m "$F/AVKit.framework/AVKit" | grep -E "isOnScreenForVolumeDisplay|windowSceneForVolumeDisplay" | head
-          echo "### MPVolumeHUDController _updateVisibilityForVolumeDisplays"
-          xcrun otool -tV -p '-[MPVolumeHUDController _updateVisibilityForVolumeDisplays:inWindowScene:]' "$F/MediaPlayer.framework/MediaPlayer" | grep -E "objc_msgSend\\$|bl\s" | head -60
-          echo "### MPVolumeView isOnScreenForVolumeDisplay"
-          xcrun otool -tV -p '-[MPVolumeView isOnScreenForVolumeDisplay]' "$F/MediaPlayer.framework/MediaPlayer" | head -80
-          echo "### AVPlayerLayer / PiP volume"
-          xcrun otool -tV "$F/AVKit.framework/AVKit" | awk '/^[-+]\[.*\]:$/{fn=$0} /windowSceneVolumeHUDAssertions|AVVolumeHUDAssertion|setSystemVolumeHUDEnabled:forSceneVolumeHudAssertion/{print fn}' | sort | uniq -c | head -40
+          echo "########## _updateVisibilityForVolumeDisplays"; body '-[MPVolumeHUDController _updateVisibilityForVolumeDisplays:inWindowScene:]:' 200
+          echo "########## callers of _setIsOffScreen"
+          awk '/^[-+_].*:$/{fn=$0} /_setIsOffScreen:/{print fn}' mp.s | sort | uniq -c
+          echo "########## callers of removeVolumeDisplay / addVolumeDisplay"
+          awk '/^[-+_].*:$/{fn=$0} /msgSend\$(removeVolumeDisplay|addVolumeDisplay):/{print fn}' mp.s | sort | uniq -c
