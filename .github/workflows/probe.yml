@@ -8,16 +8,23 @@ jobs:
     steps:
       - run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
-          xcrun simctl list runtimes -j | python3 -c "import json,sys;[print(r['identifier'],r.get('runtimeRoot'),r.get('bundlePath')) for r in json.load(sys.stdin)['runtimes']]"
-          RTROOT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys;rs=[r for r in json.load(sys.stdin)['runtimes'] if 'iOS' in r['identifier']];print(rs[-1]['runtimeRoot'])")
-          echo "RTROOT=$RTROOT"
-          ROOT="$RTROOT"
-          for fw in MediaPlayer AVKit UIKitCore AVFoundation AVFCore MediaControls; do
-            for p in "$ROOT/System/Library/Frameworks/$fw.framework/$fw" "$ROOT/System/Library/PrivateFrameworks/$fw.framework/$fw"; do
-              [ -f "$p" ] || continue
-              echo "=== $fw strings"
-              strings -a "$p" | grep -iE "volumehud|VolumeHUD|SystemVolumeHUD|HUDHidden|hidesSystemVolume|suppress.*volume|volume.*suppress" | sort -u | head -80
-              echo "=== $fw objc methods"
-              xcrun nm -m "$p" 2>/dev/null | grep -iE "VolumeHUD|SystemVolumeHUD|HUDVisib|_isVisible|setVolumeHUD|volumeHUD" | head -80
-            done
+          ROOT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys;rs=[r for r in json.load(sys.stdin)['runtimes'] if 'iOS' in r['identifier']];print(rs[-1]['runtimeRoot'])")
+          F="$ROOT/System/Library/Frameworks"; P="$ROOT/System/Library/PrivateFrameworks"
+          callers() { # $1 binary, $2 regex of selector
+            xcrun otool -tV "$1" | awk -v pat="$2" '/^[-+]\[.*\]:$|^_.*:$/{fn=$0} $0 ~ pat {print fn}' | sort | uniq -c | head -40
+          }
+          echo "### callers of HUD selectors"
+          for b in "$F/MediaPlayer.framework/MediaPlayer" "$F/AVKit.framework/AVKit" "$P/AVFCore.framework/AVFCore" "$F/UIKit.framework/UIKit" "$P/UIKitCore.framework/UIKitCore" "$P/MediaExperience.framework/MediaExperience" "$F/WebKit.framework/WebKit" "$P/WebCore.framework/WebCore"; do
+            [ -f "$b" ] || { echo "missing $b"; continue; }
+            echo "== $(basename $b)"
+            callers "$b" 'addVolumeDisplay:|registerView:inContext:|_setSystemVolumeHUDEnabled|setSystemVolumeHUDEnabled|initWithSceneIdentifier:clientIdentifier:|setPrefersSystemVolumeHUDHidden:|getMPVolumeHUDControllerClass|MPVolumeHUDController'
           done
+          echo "### isOnScreenForVolumeDisplay impls"
+          xcrun nm -m "$F/MediaPlayer.framework/MediaPlayer" | grep -E "isOnScreenForVolumeDisplay|windowSceneForVolumeDisplay|volumeAudioCategory" | head
+          xcrun nm -m "$F/AVKit.framework/AVKit" | grep -E "isOnScreenForVolumeDisplay|windowSceneForVolumeDisplay" | head
+          echo "### MPVolumeHUDController _updateVisibilityForVolumeDisplays"
+          xcrun otool -tV -p '-[MPVolumeHUDController _updateVisibilityForVolumeDisplays:inWindowScene:]' "$F/MediaPlayer.framework/MediaPlayer" | grep -E "objc_msgSend\\$|bl\s" | head -60
+          echo "### MPVolumeView isOnScreenForVolumeDisplay"
+          xcrun otool -tV -p '-[MPVolumeView isOnScreenForVolumeDisplay]' "$F/MediaPlayer.framework/MediaPlayer" | head -80
+          echo "### AVPlayerLayer / PiP volume"
+          xcrun otool -tV "$F/AVKit.framework/AVKit" | awk '/^[-+]\[.*\]:$/{fn=$0} /windowSceneVolumeHUDAssertions|AVVolumeHUDAssertion|setSystemVolumeHUDEnabled:forSceneVolumeHudAssertion/{print fn}' | sort | uniq -c | head -40
