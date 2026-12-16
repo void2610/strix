@@ -8,16 +8,16 @@ jobs:
     steps:
       - run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
-          RT=$(ls -d /Library/Developer/CoreSimulator/Volumes/*/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS*.simruntime 2>/dev/null | sort -V | tail -1)
-          [ -z "$RT" ] && RT=$(ls -d "$(xcode-select -p)"/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime | tail -1)
-          echo "RT=$RT"
-          ROOT="$RT/Contents/Resources/RuntimeRoot"
+          xcrun simctl list runtimes -j | python3 -c "import json,sys;[print(r['identifier'],r.get('runtimeRoot'),r.get('bundlePath')) for r in json.load(sys.stdin)['runtimes']]"
+          RTROOT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys;rs=[r for r in json.load(sys.stdin)['runtimes'] if 'iOS' in r['identifier']];print(rs[-1]['runtimeRoot'])")
+          echo "RTROOT=$RTROOT"
+          ROOT="$RTROOT"
           for fw in MediaPlayer AVKit UIKitCore AVFoundation AVFCore MediaControls; do
             for p in "$ROOT/System/Library/Frameworks/$fw.framework/$fw" "$ROOT/System/Library/PrivateFrameworks/$fw.framework/$fw"; do
               [ -f "$p" ] || continue
               echo "=== $fw strings"
               strings -a "$p" | grep -iE "volumehud|VolumeHUD|SystemVolumeHUD|HUDHidden|hidesSystemVolume|suppress.*volume|volume.*suppress" | sort -u | head -80
               echo "=== $fw objc methods"
-              nm -m "$p" 2>/dev/null | grep -iE "VolumeHUD|SystemVolumeHUD|HUDVisib|_isVisible|setVolumeHUD|volumeHUD" | head -80
+              xcrun nm -m "$p" 2>/dev/null | grep -iE "VolumeHUD|SystemVolumeHUD|HUDVisib|_isVisible|setVolumeHUD|volumeHUD" | head -80
             done
           done
