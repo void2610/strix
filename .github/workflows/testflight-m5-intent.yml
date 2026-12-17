@@ -1,0 +1,22 @@
+name: Strix TestFlight via M5
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate M5 TestFlight intent
+    if: github.ref == 'refs/heads/main' && github.actor_id == '52399972' && github.run_attempt == '1'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/select-ci-xcode.sh
+      - run: bash scripts/testflight.sh validate
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}

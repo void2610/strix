@@ -3,8 +3,8 @@ set -euo pipefail
 
 mode="${1:-}"
 case "$mode" in
-  validate | upload) ;;
-  *) echo "Usage: $0 validate|upload" >&2; exit 2 ;;
+  validate | upload | upload-local) ;;
+  *) echo "Usage: $0 validate|upload|upload-local" >&2; exit 2 ;;
 esac
 : "${RUNNER_TEMP:?Set RUNNER_TEMP}"
 if [[ "$mode" == upload ]]; then
@@ -14,6 +14,11 @@ if [[ "$mode" == upload ]]; then
       exit 2
     fi
   done
+fi
+if [[ "$mode" == upload-local ]]; then
+  : "${APPLE_TEAM_ID:?Set APPLE_TEAM_ID}"
+fi
+if [[ "$mode" != validate ]]; then
   BUILD_NUMBER="$(python3 "$(dirname "${BASH_SOURCE[0]}")/testflight-build-number.py")"
 else
   : "${BUILD_NUMBER:?Set BUILD_NUMBER}"
@@ -38,6 +43,11 @@ if [[ "$mode" == upload ]]; then
   /usr/bin/openssl pkey -in "$key_path" -check -noout >/dev/null
   authentication=(-allowProvisioningUpdates -authenticationKeyPath "$key_path"
     -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+fi
+if [[ "$mode" == upload-local ]]; then
+  authentication=(-allowProvisioningUpdates)
+fi
+if [[ "$mode" != validate ]]; then
   signing=(DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic)
 fi
 
