@@ -11,13 +11,12 @@ on:
     paths:
       - '.github/workflows/testflight.yml'
       - 'scripts/testflight.sh'
+      - 'scripts/testflight-build-number.py'
+      - 'scripts/test_testflight_build_number.py'
       - 'scripts/select-ci-xcode.sh'
 
 permissions:
   contents: read
-
-env:
-  BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
 
 jobs:
   validate:
@@ -29,7 +28,10 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/select-ci-xcode.sh
+      - run: python3 scripts/test_testflight_build_number.py
       - run: bash scripts/testflight.sh validate
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
 
   publish:
     if: github.event_name == 'workflow_dispatch' && inputs.upload
@@ -57,4 +59,5 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TESTFLIGHT_BUILD_FLOOR: ${{ vars.TESTFLIGHT_BUILD_FLOOR }}
         run: bash scripts/testflight.sh upload

@@ -104,7 +104,14 @@ GitHub の Settings → Environments に `testflight` を作り、デプロイ�
 | `APPLE_TEAM_ID` | 対応する Apple Developer Team ID |
 
 Secrets が欠けた配信要求は失敗する。配信専用キーを利用し、他プロジェクトの秘密は流用しない。
-ビルド番号は Actions の実行番号と再実行番号から作る。
+
+### 配布用ビルド番号
+
+- 配布は UTC 時刻と配布済みビルド番号の下限から採番する。現在の既定の下限は Strix 1.0 の `202612171222`。PR の署名なし検証は従来どおり GitHub の実行番号を使い、配布しない。
+- 配布元は一つにする。GitHub Actions の配布は直列だが、手元の Xcode や Xcode Cloud とは連動しない。手動の代替配布をするときは CI の実行・待機がないことを確認し、同じ番号をアプリと Widget に設定する。
+- 手動採番は、App Store Connect で同じバージョンの最大ビルド番号を確認してから、`TESTFLIGHT_BUILD_FLOOR=<最大番号> python3 scripts/testflight-build-number.py` を実行する。表示された番号は一回分の予約であり、失敗しても使い回さない。番号を予約した後は再度採番せず、Xcode の `CURRENT_PROJECT_VERSION` に渡す。
+- GitHub 以外でより大きい番号を配布した場合は、次の CI 配布を開始する前に `testflight` 環境の変数 `TESTFLIGHT_BUILD_FLOOR` にその番号を入れる。Xcode Cloud と切り替える場合も同じバージョンに両方から配布しない。
+
 
 ## テスト
 
