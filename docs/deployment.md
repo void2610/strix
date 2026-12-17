@@ -86,23 +86,25 @@ iOS 版と同じアプリターゲットを Mac Catalyst でビルドする（�
 
 ## TestFlight 配布（CI）
 
-`.github/workflows/testflight.yml` が main への push ごと（docs と .md だけの変更は除く）と手動実行で、iOS 版をアーカイブして TestFlight に上げる。
+- 配布は GitHub Actions の **Strix TestFlight → Run workflow → main → Upload をオン** にしたときだけ。通常の push や PR で配布しない。
+- Upload がオフの場合と、このフローを変更する PR では、署名なしの Release アーカイブと本体・ウィジェットのビルド番号だけを確認する。初回配布は Apple 側の既存ビルド番号と競合しないことも確認する。
+- 配布時は API キーで自動署名・プロビジョニングを許可し、内部 TestFlight 用としてアップロードする。App Store 公開や外部テスター配布は行わない。
+- CI 成功は Apple へのアップロード受理まで。App Store Connect で処理完了と内部テストグループへの追加を確認して初めて配信済み。対象グループを自動配布にしておくと、後続ビルドも処理完了後に届く。
+- App Store Connect で有料チームの `void2610.Strix` レコードと本人だけの内部テストグループを用意する。ウィジェット `void2610.Strix.StrixWidgetExtension` の署名も同じチームで行う。
 
-- 前提: 有料の Apple Developer Program のチームと、App Store Connect に `void2610.Strix` のアプリが登録済みであること（今の Personal Team では TestFlight に出せない）
-- 署名: アーカイブは署名なしで作り、書き出し時に App Store Connect API キーでクラウド署名する。証明書やプロファイルを secrets に置かない
-- ビルド番号: `CURRENT_PROJECT_VERSION` を GitHub Actions の run 番号で上書きする（毎回一意になる）
-- secrets が揃っていないときはジョブを警告付きでスキップする
+### 必要な Actions secrets
 
-### 必要な secrets（リポジトリの Settings → Secrets and variables → Actions）
+GitHub の Settings → Environments に `testflight` を作り、デプロイ可能なブランチを `main` だけにして、以下をその環境の secrets に登録する。
 
 | 名前 | 中身 |
 |---|---|
-| `ASC_KEY_ID` | App Store Connect API キーの Key ID |
-| `ASC_ISSUER_ID` | 同じ画面の Issuer ID |
-| `ASC_KEY_P8_BASE64` | ダウンロードした `AuthKey_XXXX.p8` を `base64 -i AuthKey_XXXX.p8` した文字列 |
-| `APPLE_TEAM_ID` | 有料チームの Team ID（10 桁） |
+| `ASC_KEY_ID` | この配信に使う App Store Connect API Key ID |
+| `ASC_ISSUER_ID` | 対応する Issuer ID |
+| `ASC_KEY_P8_BASE64` | 対応する API キーの Base64（リポジトリには置かない） |
+| `APPLE_TEAM_ID` | 対応する Apple Developer Team ID |
 
-API キーは App Store Connect の「ユーザとアクセス → 統合 → App Store Connect API」で、クラウド署名を使えるよう Admin ロールで作る。
+Secrets が欠けた配信要求は失敗する。配信専用キーを利用し、他プロジェクトの秘密は流用しない。
+ビルド番号は Actions の実行番号と再実行番号から作る。
 
 ## テスト
 
