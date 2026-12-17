@@ -122,3 +122,14 @@ xcodebuild test -project Strix.xcodeproj -scheme Strix \
   -only-testing:StrixTests \
   2>&1 | grep -E "passed|failed|error:"
 ```
+
+### Apple のブラウザ認証が使えない場合: M5 配布ブリッジ
+
+GitHub ホストは公開リポジトリの署名なし検証だけを行う。署名は Apple Account にサインイン済みの M5 でのみ行う。GitHub のセルフホスト Runner を登録せず、秘密鍵や Apple セッションを GitHub にコピーしない。
+
+1. 従来の鍵付き配布と M5 経由の配布を並行して使わない。GitHub 側のブランチ保護の有無に関係なく、M5 はローカルで確認した固定 SHA が現在の main と一致するときだけ動く。
+2. 検証済みの `scripts/testflight-m5-bridge.py` を M5 のユーザー専用ディレクトリに固定して置く。Apple Account にサインインした同じ GUI ユーザーで、公式 GitHub CLI のログインと Strix のコミット状態の書き込み権限を確認する。過去の依頼を処理しないよう、運用開始日時を UTC で決める。
+3. `scripts/testflight-m5-launchagent.plist.example` を元に、ユーザー LaunchAgent の `ProgramArguments` に Python 3、固定したスクリプト、`--repo-dir` と Strix のローカルリポジトリ、`--approved-sha` と監査済み main の完全 SHA、`--not-before` と手順 2 の日時を設定する。`PATH` に `gh`・`git`・`python3`・`xcodebuild` を含め、`RunAtLoad` と適切な `StartInterval`（例: 60）を使う。新しい main は意図的に確認し、承認 SHA を更新するまで配布しない。
+4. GitHub の **Strix TestFlight via M5 → Run workflow → main** を所有者が手動実行する。既定は `validate_only`。まず `--dry-run` で検証を確認し、その後は M5 のローカル署名・エクスポートのみを実行する。実配布は明示的な `publish` の実行だけが対象。署名を許可した後はコミットの `testflight/m5-signing` と、M5 のユーザー専用ログで結果を確認する。Xcode の CLI が端末上で使えることと、LaunchAgent の実動は別なので、初回に後者も確認する。
+
+コミット状態の成功は Apple のアップロード受理まで。処理済み・インストール可能とは限らない。再実行は認めない。失敗や中断時は App Store Connect で同じ配布が受理されていないことを確認してから新しい手動実行を依頼する。同じ依頼を再投入してはいけない。
