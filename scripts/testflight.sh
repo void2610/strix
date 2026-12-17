@@ -35,7 +35,7 @@ if [[ "$mode" == upload ]]; then
   umask 077
   printf '%s' "$ASC_KEY_P8_BASE64" | /usr/bin/base64 -D > "$key_path"
   unset ASC_KEY_P8_BASE64
-  /usr/bin/openssl pkey -in "$key_path" -check -noout >/dev/null
+  /usr/bin/openssl pkey -in "$key_path" -noout >/dev/null
   authentication=(-allowProvisioningUpdates -authenticationKeyPath "$key_path"
     -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
   signing=(DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic)
