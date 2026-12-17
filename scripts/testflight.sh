@@ -7,7 +7,17 @@ case "$mode" in
   *) echo "Usage: $0 validate|upload" >&2; exit 2 ;;
 esac
 : "${RUNNER_TEMP:?Set RUNNER_TEMP}"
-: "${BUILD_NUMBER:?Set BUILD_NUMBER}"
+if [[ "$mode" == upload ]]; then
+  for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64 APPLE_TEAM_ID; do
+    if [[ -z "${!name:-}" ]]; then
+      echo "::error::Set $name before requesting a TestFlight upload." >&2
+      exit 2
+    fi
+  done
+  BUILD_NUMBER="$(python3 "$(dirname "${BASH_SOURCE[0]}")/testflight-build-number.py")"
+else
+  : "${BUILD_NUMBER:?Set BUILD_NUMBER}"
+fi
 if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*(\.[1-9][0-9]*)?$ ]]; then
   echo "Invalid TestFlight build number" >&2
   exit 2
@@ -22,12 +32,6 @@ archive_path="$scratch/Strix.xcarchive"
 authentication=()
 signing=(CODE_SIGNING_ALLOWED=NO)
 if [[ "$mode" == upload ]]; then
-  for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64 APPLE_TEAM_ID; do
-    if [[ -z "${!name:-}" ]]; then
-      echo "::error::Set $name before requesting a TestFlight upload." >&2
-      exit 2
-    fi
-  done
   umask 077
   printf '%s' "$ASC_KEY_P8_BASE64" | /usr/bin/base64 -D > "$key_path"
   unset ASC_KEY_P8_BASE64
