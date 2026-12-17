@@ -2,6 +2,14 @@ name: Strix TestFlight via M5
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        required: true
+        default: validate_only
+        options:
+          - validate_only
+          - publish
 
 permissions:
   contents: read
@@ -20,3 +28,19 @@ jobs:
       - run: bash scripts/testflight.sh validate
         env:
           BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+
+  validate_only:
+    name: M5 local export only
+    needs: validate
+    if: inputs.mode == 'validate_only'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Local signed export only; no TestFlight upload.'
+
+  publish:
+    name: M5 authorized TestFlight release
+    needs: validate
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Explicit TestFlight release requested.'

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.void2610.strix.testflight</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/CHANGE_ME/Library/Application Support/Strix/testflight-m5-bridge.py</string>
+    <string>--repo-dir</string><string>/Users/CHANGE_ME/Documents/GitHub/strix</string>
+    <string>--approved-sha</string><string>CHANGE_ME_FULL_COMMIT_SHA</string>
+    <string>--not-before</string><string>CHANGE_ME_ISO_UTC</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/etc/profiles/per-user/shuya/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/Users/CHANGE_ME/Library/Logs/strix-testflight-bridge.log</string>
+  <key>StandardErrorPath</key><string>/Users/CHANGE_ME/Library/Logs/strix-testflight-bridge.log</string>
+</dict>
+</plist>

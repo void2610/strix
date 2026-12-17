@@ -3,8 +3,8 @@ set -euo pipefail
 
 mode="${1:-}"
 case "$mode" in
-  validate | upload | upload-local) ;;
-  *) echo "Usage: $0 validate|upload|upload-local" >&2; exit 2 ;;
+  validate | upload | upload-local | export-local) ;;
+  *) echo "Usage: $0 validate|upload|upload-local|export-local" >&2; exit 2 ;;
 esac
 : "${RUNNER_TEMP:?Set RUNNER_TEMP}"
 if [[ "$mode" == upload ]]; then
@@ -15,7 +15,7 @@ if [[ "$mode" == upload ]]; then
     fi
   done
 fi
-if [[ "$mode" == upload-local ]]; then
+if [[ "$mode" == upload-local || "$mode" == export-local ]]; then
   : "${APPLE_TEAM_ID:?Set APPLE_TEAM_ID}"
 fi
 if [[ "$mode" != validate ]]; then
@@ -44,7 +44,7 @@ if [[ "$mode" == upload ]]; then
   authentication=(-allowProvisioningUpdates -authenticationKeyPath "$key_path"
     -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
 fi
-if [[ "$mode" == upload-local ]]; then
+if [[ "$mode" == upload-local || "$mode" == export-local ]]; then
   authentication=(-allowProvisioningUpdates)
 fi
 if [[ "$mode" != validate ]]; then
@@ -84,7 +84,18 @@ cat > "$options" <<'PLIST'
 </plist>
 PLIST
 /usr/bin/plutil -insert teamID -string "$APPLE_TEAM_ID" "$options"
+if [[ "$mode" == export-local ]]; then
+  : "${STRIX_LOCAL_EXPORT_DIR:?Set STRIX_LOCAL_EXPORT_DIR}"
+  /usr/bin/plutil -replace destination -string export "$options"
+  export_path="$STRIX_LOCAL_EXPORT_DIR"
+else
+  export_path="$scratch/export"
+fi
 /usr/bin/plutil -lint "$options"
 xcodebuild -exportArchive -archivePath "$archive_path" \
-  -exportPath "$scratch/export" -exportOptionsPlist "$options" "${authentication[@]}"
-echo "Upload accepted for processing. This does not mean the build is installable yet."
+  -exportPath "$export_path" -exportOptionsPlist "$options" "${authentication[@]}"
+if [[ "$mode" == export-local ]]; then
+  echo "Signed local export completed; nothing was uploaded."
+else
+  echo "Upload accepted for processing. This does not mean the build is installable yet."
+fi
