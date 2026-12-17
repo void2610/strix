@@ -10,6 +10,7 @@ import tempfile
 
 # Already accepted for Strix 1.0. Do not start below this, even on a fresh runner.
 ACCEPTED_FLOOR = (202612171222, 0)
+BUILD_TIMEZONE = datetime.timezone(datetime.timedelta(hours=9), "JST")
 
 
 def parse(value):
@@ -31,8 +32,8 @@ def allocate(state, now, floor="", requested=""):
             if number <= latest:
                 raise ValueError("requested build number is not above the previous build or floor")
         else:
-            utc = now.astimezone(datetime.timezone.utc)
-            candidate = (int(utc.strftime("%Y%m%d%H%M")), utc.second + 1)
+            jst = now.astimezone(BUILD_TIMEZONE)
+            candidate = (int(jst.strftime("%Y%m%d%H%M")), jst.second + 1)
             successor = (latest[0], latest[1] + 1) if latest[1] < 99 else (latest[0] + 1, 1)
             number = max(candidate, successor)
         value = f"{number[0]}.{number[1]}" if number[1] else str(number[0])
