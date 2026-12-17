@@ -1,0 +1,60 @@
+name: Strix TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload an internal-only build (main only)
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/testflight.yml'
+      - 'scripts/testflight.sh'
+      - 'scripts/select-ci-xcode.sh'
+
+permissions:
+  contents: read
+
+env:
+  BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request' || !inputs.upload
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/select-ci-xcode.sh
+      - run: bash scripts/testflight.sh validate
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.upload
+    runs-on: macos-26
+    timeout-minutes: 35
+    environment: testflight
+    concurrency:
+      group: strix-testflight-upload
+      cancel-in-progress: false
+    steps:
+      - name: Require main for uploads
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo '::error::Only main can upload to TestFlight.'
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/select-ci-xcode.sh
+
+      - name: Sign and upload to internal TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/testflight.sh upload

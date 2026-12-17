@@ -84,6 +84,28 @@ iOS 版と同じアプリターゲットを Mac Catalyst でビルドする（�
 - **Sandbox**: Mac では App Sandbox が有効なため、通信には `ENABLE_OUTGOING_NETWORK_CONNECTIONS`（`com.apple.security.network.client`）が必須。iOS では効かない設定なので iOS 版だけ見ていると欠落に気付かない
 - **Mac で無効な機能**: Live Activity（ActivityKit が Mac Catalyst で使えない。ウィジェット拡張は iOS のみ埋め込む）
 
+## TestFlight 配布（CI）
+
+- 配布は GitHub Actions の **Strix TestFlight → Run workflow → main → Upload をオン** にしたときだけ。通常の push や PR で配布しない。
+- Upload がオフの場合と、このフローを変更する PR では、署名なしの Release アーカイブと本体・ウィジェットのビルド番号だけを確認する。初回配布は Apple 側の既存ビルド番号と競合しないことも確認する。
+- 配布時は API キーで自動署名・プロビジョニングを許可し、内部 TestFlight 用としてアップロードする。App Store 公開や外部テスター配布は行わない。
+- CI 成功は Apple へのアップロード受理まで。App Store Connect で処理完了と内部テストグループへの追加を確認して初めて配信済み。対象グループを自動配布にしておくと、後続ビルドも処理完了後に届く。
+- App Store Connect で有料チームの `void2610.Strix` レコードと本人だけの内部テストグループを用意する。ウィジェット `void2610.Strix.StrixWidgetExtension` の署名も同じチームで行う。
+
+### 必要な Actions secrets
+
+GitHub の Settings → Environments に `testflight` を作り、デプロイ可能なブランチを `main` だけにして、以下をその環境の secrets に登録する。
+
+| 名前 | 中身 |
+|---|---|
+| `ASC_KEY_ID` | この配信に使う App Store Connect API Key ID |
+| `ASC_ISSUER_ID` | 対応する Issuer ID |
+| `ASC_KEY_P8_BASE64` | 対応する API キーの Base64（リポジトリには置かない） |
+| `APPLE_TEAM_ID` | 対応する Apple Developer Team ID |
+
+Secrets が欠けた配信要求は失敗する。配信専用キーを利用し、他プロジェクトの秘密は流用しない。
+ビルド番号は Actions の実行番号と再実行番号から作る。
+
 ## テスト
 
 ```bash
