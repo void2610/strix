@@ -88,7 +88,7 @@ iOS 版と同じアプリターゲットを Mac Catalyst でビルドする（�
 
 - 配布は GitHub Actions の **Strix TestFlight → Run workflow → main → Upload をオン** にしたときだけ。通常の push や PR で配布しない。
 - Upload がオフの場合と、このフローを変更する PR では、署名なしの Release アーカイブと本体・ウィジェットのビルド番号だけを確認する。初回配布は Apple 側の既存ビルド番号と競合しないことも確認する。
-- 配布時は API キーで自動署名・プロビジョニングを許可し、内部 TestFlight 用としてアップロードする。App Store 公開や外部テスター配布は行わない。
+- 配布時は GitHub ホストの一時キーチェーンで手動署名し、内部 TestFlight 専用 IPA を書き出す。App Store Connect API キーは、署名済み IPA のアップロードにだけ使う。App Store 公開や外部テスター配布は行わない。
 - CI 成功は Apple へのアップロード受理まで。App Store Connect で処理完了と内部テストグループへの追加を確認して初めて配信済み。対象グループを自動配布にしておくと、後続ビルドも処理完了後に届く。
 - App Store Connect で有料チームの `void2610.Strix` レコードと本人だけの内部テストグループを用意する。ウィジェット `void2610.Strix.StrixWidgetExtension` の署名も同じチームで行う。
 
@@ -102,12 +102,16 @@ GitHub の Settings → Environments に `testflight` を作り、デプロイ�
 | `ASC_ISSUER_ID` | 対応する Issuer ID |
 | `ASC_KEY_P8_BASE64` | 対応する API キーの Base64（リポジトリには置かない） |
 | `APPLE_TEAM_ID` | 対応する Apple Developer Team ID |
+| `IOS_DISTRIBUTION_P12_BASE64` | Strix CI 専用 Apple Distribution 証明書と秘密鍵を含む、パスワード付き PKCS#12 の Base64 |
+| `IOS_DISTRIBUTION_P12_PASSWORD` | 上記 PKCS#12 のパスワード |
+| `IOS_APP_PROFILE_BASE64` | `void2610.Strix` の App Store Connect 配布プロファイルの Base64 |
+| `IOS_WIDGET_PROFILE_BASE64` | `void2610.Strix.StrixWidgetExtension` の App Store Connect 配布プロファイルの Base64 |
 
-Secrets が欠けた配信要求は失敗する。配信専用キーを利用し、他プロジェクトの秘密は流用しない。
+両プロファイルを同じ CI 専用証明書に紐付ける。有効期限より前に、専用証明書と両プロファイルを更新する。秘密は `testflight` 環境にのみ登録し、他プロジェクトや個人 Mac の署名を流用しない。
 
 ### 配布用ビルド番号
 
-- 配布は UTC 時刻と配布済みビルド番号の下限から採番する。現在の既定の下限は Strix 1.0 の `202612171222`。PR の署名なし検証は従来どおり GitHub の実行番号を使い、配布しない。
+- 配布は JST（日本標準時）と配布済みビルド番号の下限から採番する。現在の既定の下限は Strix 1.0 の `202612171222`。PR の署名なし検証は従来どおり GitHub の実行番号を使い、配布しない。
 - 配布元は一つにする。GitHub Actions の配布は直列だが、手元の Xcode や Xcode Cloud とは連動しない。手動の代替配布をするときは CI の実行・待機がないことを確認し、同じ番号をアプリと Widget に設定する。
 - 手動採番は、App Store Connect で同じバージョンの最大ビルド番号を確認してから、`TESTFLIGHT_BUILD_FLOOR=<最大番号> python3 scripts/testflight-build-number.py` を実行する。表示された番号は一回分の予約であり、失敗しても使い回さない。番号を予約した後は再度採番せず、Xcode の `CURRENT_PROJECT_VERSION` に渡す。
 - GitHub 以外でより大きい番号を配布した場合は、次の CI 配布を開始する前に `testflight` 環境の変数 `TESTFLIGHT_BUILD_FLOOR` にその番号を入れる。Xcode Cloud と切り替える場合も同じバージョンに両方から配布しない。

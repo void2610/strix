@@ -11,6 +11,9 @@ on:
     paths:
       - '.github/workflows/testflight.yml'
       - 'scripts/testflight.sh'
+      - 'scripts/testflight-signing.py'
+      - 'scripts/test_testflight_signing.py'
+      - 'Strix.xcodeproj/project.pbxproj'
       - 'scripts/testflight-build-number.py'
       - 'scripts/test_testflight_build_number.py'
       - 'scripts/select-ci-xcode.sh'
@@ -29,6 +32,7 @@ jobs:
           persist-credentials: false
       - run: bash scripts/select-ci-xcode.sh
       - run: python3 scripts/test_testflight_build_number.py
+      - run: python3 scripts/test_testflight_signing.py
       - run: bash scripts/testflight.sh validate
         env:
           BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
@@ -53,11 +57,21 @@ jobs:
           persist-credentials: false
       - run: bash scripts/select-ci-xcode.sh
 
-      - name: Sign and upload to internal TestFlight
+      - name: Sign and export internal-only IPA
+        id: sign
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          IOS_APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+          IOS_WIDGET_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROFILE_BASE64 }}
+          TESTFLIGHT_BUILD_FLOOR: ${{ vars.TESTFLIGHT_BUILD_FLOOR }}
+        run: bash scripts/testflight.sh sign
+
+      - name: Upload signed IPA to TestFlight
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TESTFLIGHT_BUILD_FLOOR: ${{ vars.TESTFLIGHT_BUILD_FLOOR }}
+          IPA_PATH: ${{ steps.sign.outputs.ipa }}
         run: bash scripts/testflight.sh upload

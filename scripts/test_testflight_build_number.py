@@ -15,7 +15,7 @@ spec.loader.exec_module(number)
 
 
 def issue(path):
-    return number.allocate(path, dt.datetime(2026, 12, 17, 12, 22, tzinfo=dt.timezone.utc))
+    return number.allocate(path, dt.datetime(2026, 12, 17, 3, 22, tzinfo=dt.timezone.utc))
 
 
 class TestBuildNumber(unittest.TestCase):
@@ -29,6 +29,12 @@ class TestBuildNumber(unittest.TestCase):
         self.assertEqual(issue(self.path), "202612171222.2")
         earlier = dt.datetime(2026, 12, 15, tzinfo=dt.timezone.utc)
         self.assertEqual(number.allocate(self.path, earlier), "202612171222.3")
+
+    def test_separate_hosted_runs_use_jst_above_already_uploaded_floor(self):
+        first = dt.datetime(2026, 12, 17, 4, 1, 4, tzinfo=dt.timezone.utc)
+        later = dt.datetime(2026, 12, 17, 4, 1, 8, tzinfo=dt.timezone.utc)
+        self.assertEqual(number.allocate(self.path, first), "202612171301.5")
+        self.assertEqual(number.allocate(self.path.with_name("other-run"), later), "202612171301.9")
 
     def test_floor_and_carry(self):
         now = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)
