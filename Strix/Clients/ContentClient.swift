@@ -136,14 +136,14 @@ extension ContentClient {
                 }()
 
                 for browseId in candidateBrowseIds {
-                    let (initialVideos, initialToken) = try await ContentClient.fetchBrowseViaInnertubeAPI(browseId: browseId, cookies: "")
-                    if !initialVideos.isEmpty { return initialVideos }
-
-                    var continuation = initialToken
-                    while let token = continuation {
-                        let (videos, nextToken) = try await ContentClient.fetchBrowseContinuationViaInnertubeAPI(cookies: "", continuation: token)
-                        if !videos.isEmpty { return videos }
-                        continuation = nextToken
+                    let initial = try await ContentClient.fetchBrowseViaInnertubeAPI(browseId: browseId, cookies: "")
+                    // 1ページ目だけ返さず、continuation が尽きるまで全ページを集める
+                    let videos = try await ContentClient.collectAllPages(initial: initial) { token in
+                        try await ContentClient.fetchBrowseContinuationViaInnertubeAPI(cookies: "", continuation: token)
+                    }
+                    if !videos.isEmpty {
+                        strixLog("プレイリスト[\(browseId)] 全\(videos.count)件")
+                        return videos
                     }
                 }
 
@@ -288,6 +288,23 @@ extension ContentClient {
 
     private static func fetchHomeNextPageViaInnertubeAPI(cookies: String, continuation: String) async throws -> ([VideoItem], String?) {
         try await fetchBrowseContinuationViaInnertubeAPI(cookies: cookies, continuation: continuation)
+    }
+
+    /// continuation token が尽きるまで全ページの動画を集める。
+    /// 空ページでも token が続く場合は次へ進み、同じ token が繰り返されたら打ち切る。
+    static func collectAllPages(
+        initial: ([VideoItem], String?),
+        fetchNext: (String) async throws -> ([VideoItem], String?)
+    ) async throws -> [VideoItem] {
+        var videos = initial.0
+        var seenTokens = Set<String>()
+        var continuation = initial.1
+        while let token = continuation, seenTokens.insert(token).inserted {
+            let (pageVideos, nextToken) = try await fetchNext(token)
+            videos.append(contentsOf: pageVideos)
+            continuation = nextToken
+        }
+        return videos
     }
 }
 

@@ -85,11 +85,26 @@ extension AccountClient {
                     youtubeModel: model,
                     data: [.browseId: vlId]
                 )
+                var partialVideos: [VideoItem] = []
                 if error == nil, var response {
-                    while response.continuationToken != nil {
+                    var continuationFailed = false
+                    var seenTokens = Set<String>()
+                    while let token = response.continuationToken {
+                        // 同じ token が繰り返されたら進んでいないので打ち切る
+                        guard seenTokens.insert(token).inserted else {
+                            continuationFailed = true
+                            break
+                        }
                         let (continuation, continuationError) = await response.fetchContinuation(youtubeModel: model)
-                        if continuationError != nil { break }
-                        guard let continuation else { break }
+                        if let continuationError {
+                            strixLog("プレイリスト continuation 取得エラー: \(continuationError)")
+                            continuationFailed = true
+                            break
+                        }
+                        guard let continuation else {
+                            continuationFailed = true
+                            break
+                        }
                         response.mergeWithContinuation(continuation)
                     }
                     let setVideoIds = response.videoIdsInPlaylist ?? []
@@ -110,10 +125,22 @@ extension AccountClient {
                             }
                             return item
                         }
-                    if !videos.isEmpty { return videos }
+                    if !continuationFailed, !videos.isEmpty {
+                        strixLog("プレイリスト[\(vlId)] 全\(videos.count)件")
+                        return videos
+                    }
+                    // 途中で止まった分は、フォールバックでも取れなかった場合の保険に残す
+                    partialVideos = videos
                 }
-                // YouTubeKit で取れなかった場合は Innertube 直接呼び出しにフォールバック
-                return try await ContentClient.live.fetchPlaylistVideos(playlistId)
+                // YouTubeKit で全件取れなかった場合は Innertube 直接呼び出しにフォールバック
+                do {
+                    let fallbackVideos = try await ContentClient.live.fetchPlaylistVideos(playlistId)
+                    if fallbackVideos.count >= partialVideos.count { return fallbackVideos }
+                } catch {
+                    if partialVideos.isEmpty { throw error }
+                    strixLog("プレイリスト フォールバック取得エラー: \(error)")
+                }
+                return partialVideos
             }
         )
     }()

@@ -3589,3 +3589,66 @@ struct SystemVolumeControllerTests {
         #expect(!view.isHidden)
     }
 }
+
+// MARK: - プレイリスト全ページ読み込みテスト
+
+struct PlaylistPaginationTests {
+
+    private func video(_ id: String) -> VideoItem {
+        VideoItem(videoId: id, title: "動画\(id)")
+    }
+
+    @Test func collectAllPagesAccumulatesUntilTokenExhausted() async throws {
+        let pages: [String: ([VideoItem], String?)] = [
+            "token1": ([video("v3"), video("v4")], "token2"),
+            "token2": ([video("v5")], nil)
+        ]
+        let videos = try await ContentClient.collectAllPages(
+            initial: ([video("v1"), video("v2")], "token1")
+        ) { token in
+            pages[token] ?? ([], nil)
+        }
+        #expect(videos.map(\.videoId) == ["v1", "v2", "v3", "v4", "v5"])
+    }
+
+    @Test func collectAllPagesContinuesThroughEmptyPage() async throws {
+        let pages: [String: ([VideoItem], String?)] = [
+            "token1": ([], "token2"),
+            "token2": ([video("v2")], nil)
+        ]
+        let videos = try await ContentClient.collectAllPages(
+            initial: ([video("v1")], "token1")
+        ) { token in
+            pages[token] ?? ([], nil)
+        }
+        #expect(videos.map(\.videoId) == ["v1", "v2"])
+    }
+
+    @Test func collectAllPagesStopsOnRepeatedToken() async throws {
+        var fetchCount = 0
+        let videos = try await ContentClient.collectAllPages(
+            initial: ([video("v1")], "token1")
+        ) { _ in
+            fetchCount += 1
+            return ([video("v2")], "token1")
+        }
+        #expect(fetchCount == 1)
+        #expect(videos.map(\.videoId) == ["v1", "v2"])
+    }
+
+    @Test func extractContinuationTokenPrefersContinuationItemOverChip() {
+        // 並び替えチップの continuationCommand より一覧末尾の continuationItemRenderer を優先する
+        let json: [String: Any] = [
+            "header": [
+                "chip": ["continuationCommand": ["token": "chip-token"]]
+            ],
+            "contents": [
+                ["playlistVideoRenderer": ["videoId": "v1"]],
+                ["continuationItemRenderer": [
+                    "continuationEndpoint": ["continuationCommand": ["token": "page-token"]]
+                ]]
+            ]
+        ]
+        #expect(ContentClient.extractContinuationToken(in: json) == "page-token")
+    }
+}

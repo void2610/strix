@@ -479,19 +479,25 @@ extension ContentClient {
         return nil
     }
 
-    /// JSON ツリーを再帰的に探索して continuation token を抽出する。
+    /// 次ページ用の continuation token を抽出する。
+    /// 絞り込み・並び替えチップも continuationCommand を持つため、
+    /// 一覧末尾の continuationItemRenderer を優先し、無い場合だけ汎用探索に落とす。
     static func extractContinuationToken(in json: Any) -> String? {
+        extractContinuationItemToken(in: json) ?? extractAnyContinuationCommand(in: json)
+    }
+
+    private static func extractAnyContinuationCommand(in json: Any) -> String? {
         if let dict = json as? [String: Any] {
             if let cmd = dict["continuationCommand"] as? [String: Any],
                let token = cmd["token"] as? String {
                 return token
             }
             for value in dict.values {
-                if let token = extractContinuationToken(in: value) { return token }
+                if let token = extractAnyContinuationCommand(in: value) { return token }
             }
         } else if let array = json as? [Any] {
             for item in array {
-                if let token = extractContinuationToken(in: item) { return token }
+                if let token = extractAnyContinuationCommand(in: item) { return token }
             }
         }
         return nil
@@ -503,23 +509,24 @@ extension ContentClient {
             // 検索に混ざる再生リスト・コースの lockup は動画として再生できないため除く
             .filter { ($0["contentType"] as? String).map { $0 == "LOCKUP_CONTENT_TYPE_VIDEO" } ?? true }
             .compactMap { parseVideoRenderer($0) }
-        return (videos, extractSearchContinuationToken(in: json))
+        return (videos, extractContinuationItemToken(in: json))
     }
 
-    /// 検索結果の末尾にある continuationItemRenderer からトークンを取り出す。
-    /// 絞り込みチップも continuationCommand を持つため、汎用の extractContinuationToken は使えない。
-    static func extractSearchContinuationToken(in json: Any) -> String? {
+    /// 一覧末尾の continuationItemRenderer から次ページ用トークンを取り出す。
+    static func extractContinuationItemToken(in json: Any) -> String? {
         if let dict = json as? [String: Any] {
             if let item = dict["continuationItemRenderer"] as? [String: Any] {
                 let endpoint = item["continuationEndpoint"] as? [String: Any]
-                return (endpoint?["continuationCommand"] as? [String: Any])?["token"] as? String
+                if let token = (endpoint?["continuationCommand"] as? [String: Any])?["token"] as? String {
+                    return token
+                }
             }
             for value in dict.values {
-                if let token = extractSearchContinuationToken(in: value) { return token }
+                if let token = extractContinuationItemToken(in: value) { return token }
             }
         } else if let array = json as? [Any] {
             for item in array {
-                if let token = extractSearchContinuationToken(in: item) { return token }
+                if let token = extractContinuationItemToken(in: item) { return token }
             }
         }
         return nil
