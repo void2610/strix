@@ -617,14 +617,10 @@ struct CustomPlayerView: View {
                 Label("音声のみ", systemImage: vm.isAudioOnly ? "speaker.wave.2.fill" : "video.fill")
             }
 
-            // PiP（音声のみモード・非対応端末では非表示）
-            if pipManager.isSupported && !vm.isAudioOnly {
-                Button {
-                    pipManager.toggle()
-                    controller.bumpFade()
-                } label: {
-                    Label(pipManager.isActive ? "PiP を終了" : "ピクチャインピクチャ",
-                          systemImage: pipManager.isActive ? "pip.exit" : "pip.enter")
+            // 自動 PiP（音声のみモードでは非表示）
+            if !vm.isAudioOnly {
+                Toggle(isOn: autoPiPBinding) {
+                    Label("自動 PiP", systemImage: "pip.enter")
                 }
             }
 
@@ -687,6 +683,16 @@ struct CustomPlayerView: View {
             get: { vm.autoPlayNext },
             set: { _ in
                 vm.toggleAutoPlayNext()
+                controller.bumpFade()
+            }
+        )
+    }
+
+    private var autoPiPBinding: Binding<Bool> {
+        Binding(
+            get: { pipManager.isAutoPiPEnabled },
+            set: {
+                pipManager.isAutoPiPEnabled = $0
                 controller.bumpFade()
             }
         )
