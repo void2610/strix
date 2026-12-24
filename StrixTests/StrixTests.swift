@@ -3685,3 +3685,44 @@ struct PlaylistPaginationTests {
         #expect(ContentClient.extractContinuationToken(in: json) == "page-token")
     }
 }
+
+// MARK: - PiP 復帰時停止の判定テスト
+
+struct PiPReturnStopPolicyTests {
+
+    @Test func stopsOnReturnAfterBackgroundWithPiP() {
+        var policy = PiPReturnStopPolicy()
+        policy.appDidEnterBackground(isPiPActive: true)
+        #expect(policy.appDidBecomeActive() == true)
+        // 判定は1回で消費される
+        #expect(policy.appDidBecomeActive() == false)
+    }
+
+    @Test func stopsOnReturnWhenPiPStartedInBackground() {
+        var policy = PiPReturnStopPolicy()
+        policy.appDidEnterBackground(isPiPActive: false)
+        policy.piPDidStart(appInBackground: true)
+        #expect(policy.appDidBecomeActive() == true)
+    }
+
+    @Test func keepsPiPWithoutEnteringBackground() {
+        // 通知センターの開閉（background を経ない）では止めない
+        var policy = PiPReturnStopPolicy()
+        policy.piPDidStart(appInBackground: false)
+        #expect(policy.appDidBecomeActive() == false)
+    }
+
+    @Test func keepsPiPWhenBackgroundWithoutPiP() {
+        var policy = PiPReturnStopPolicy()
+        policy.appDidEnterBackground(isPiPActive: false)
+        #expect(policy.appDidBecomeActive() == false)
+    }
+
+    @Test func clearsDecisionWhenPiPStops() {
+        // 閉じるボタンで PiP を終えたら、戻っても止める対象は無い
+        var policy = PiPReturnStopPolicy()
+        policy.appDidEnterBackground(isPiPActive: true)
+        policy.piPDidStop()
+        #expect(policy.appDidBecomeActive() == false)
+    }
+}

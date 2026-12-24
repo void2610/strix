@@ -7,9 +7,43 @@
 
 import Foundation
 import AVKit
+import UIKit
+
+/// PiP 中にアプリへ戻ってきたら PiP を止めるかどうかの判定。
+/// 通知センター等の開閉（inactive ⇄ active）では止めず、
+/// バックグラウンドへ移ってから戻ったときだけ止める。
+struct PiPReturnStopPolicy {
+    private(set) var shouldStopOnReturn = false
+
+    /// バックグラウンドへ移った時点で PiP 中なら、戻ったときに止める。
+    mutating func appDidEnterBackground(isPiPActive: Bool) {
+        if isPiPActive {
+            shouldStopOnReturn = true
+        }
+    }
+
+    /// バックグラウンドへ移った後に自動 PiP が始まった場合も、戻ったときに止める。
+    mutating func piPDidStart(appInBackground: Bool) {
+        if appInBackground {
+            shouldStopOnReturn = true
+        }
+    }
+
+    /// 前面へ戻って active になったときに PiP を止めるべきかを返し、判定を消費する。
+    mutating func appDidBecomeActive() -> Bool {
+        defer { shouldStopOnReturn = false }
+        return shouldStopOnReturn
+    }
+
+    /// PiP が終わったら（閉じるボタン等）判定を捨てる。
+    mutating func piPDidStop() {
+        shouldStopOnReturn = false
+    }
+}
 
 /// AVPlayerLayer に紐づく Picture in Picture を管理する。
 /// バックグラウンド移行時の自動 PiP のオンオフ設定を持つ。
+/// PiP 中にアプリへ戻ってきたら PiP を終了し、アプリ内のプレイヤーで再生を続ける。
 @MainActor
 @Observable
 final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate {
@@ -25,6 +59,37 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
     @ObservationIgnored private weak var playerLayer: AVPlayerLayer?
     @ObservationIgnored private var controller: AVPictureInPictureController?
+    @ObservationIgnored private var returnStopPolicy = PiPReturnStopPolicy()
+    @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        notificationTokens = [
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.returnStopPolicy.appDidEnterBackground(isPiPActive: self.controller?.isPictureInPictureActive == true)
+                }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    // 同じプレイヤーのまま PiP だけ止めるので、再生/一時停止の状態はそのまま続く
+                    // willEnterForeground の時点では stopPictureInPicture が効かないため active 化で止める
+                    if self.returnStopPolicy.appDidBecomeActive() {
+                        self.controller?.stopPictureInPicture()
+                    }
+                }
+            },
+        ]
+    }
+
+    deinit {
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
 
     /// AVPlayerLayer 生成後に PiP コントローラを構築する。同一 layer に対しては再構築しない。
     func configure(with layer: AVPlayerLayer) {
@@ -55,9 +120,22 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
     // MARK: - AVPictureInPictureControllerDelegate
 
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.returnStopPolicy.piPDidStart(appInBackground: UIApplication.shared.applicationState == .background)
+        }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.returnStopPolicy.piPDidStop()
+        }
+    }
+
     /// PiP から元の再生画面へ復帰する。UI は常設のため即座に完了扱いにする。
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                 restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        Task { @MainActor in self.returnStopPolicy.piPDidStop() }
         completionHandler(true)
     }
 }
