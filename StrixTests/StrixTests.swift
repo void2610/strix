@@ -1616,6 +1616,39 @@ struct PlayerViewModelTests {
     }
 }
 
+// MARK: - 自動 PiP 設定テスト
+
+@MainActor
+struct PlayerPiPControllerTests {
+
+    @Test func autoPiPDefaultsToEnabledAndPersists() {
+        let key = "isAutoPiPEnabled"
+        let original = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let original {
+                UserDefaults.standard.set(original, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        // 未保存なら初期値はオン（従来の自動 PiP と同じ）
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(PlayerPiPController().isAutoPiPEnabled)
+
+        // オフにすると保存され、作り直してもオフのまま
+        let controller = PlayerPiPController()
+        controller.isAutoPiPEnabled = false
+        #expect(UserDefaults.standard.object(forKey: key) as? Bool == false)
+        #expect(!PlayerPiPController().isAutoPiPEnabled)
+
+        // オンに戻すと保存され、作り直してもオンのまま
+        controller.isAutoPiPEnabled = true
+        #expect(UserDefaults.standard.object(forKey: key) as? Bool == true)
+        #expect(PlayerPiPController().isAutoPiPEnabled)
+    }
+}
+
 // MARK: - 説明欄データ抽出テスト
 
 struct VideoDescriptionParsingTests {
@@ -3672,8 +3705,8 @@ struct PiPReturnStopPolicyTests {
         #expect(policy.appDidBecomeActive() == true)
     }
 
-    @Test func keepsPiPStartedManuallyInApp() {
-        // アプリ内で手動開始し、通知センターの開閉（background を経ない）では止めない
+    @Test func keepsPiPWithoutEnteringBackground() {
+        // 通知センターの開閉（background を経ない）では止めない
         var policy = PiPReturnStopPolicy()
         policy.piPDidStart(appInBackground: false)
         #expect(policy.appDidBecomeActive() == false)

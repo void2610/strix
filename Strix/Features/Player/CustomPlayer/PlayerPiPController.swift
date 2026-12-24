@@ -22,8 +22,7 @@ struct PiPReturnStopPolicy {
         }
     }
 
-    /// バックグラウンドで PiP が始まった（自動 PiP）場合も、戻ったときに止める。
-    /// アプリ内で手動開始した場合は止めない。
+    /// バックグラウンドへ移った後に自動 PiP が始まった場合も、戻ったときに止める。
     mutating func piPDidStart(appInBackground: Bool) {
         if appInBackground {
             shouldStopOnReturn = true
@@ -43,19 +42,23 @@ struct PiPReturnStopPolicy {
 }
 
 /// AVPlayerLayer に紐づく Picture in Picture を管理する。
-/// バックグラウンド移行時の自動 PiP と、手動ボタンからの開始/停止に対応する。
+/// バックグラウンド移行時の自動 PiP のオンオフ設定を持つ。
 /// PiP 中にアプリへ戻ってきたら PiP を終了し、アプリ内のプレイヤーで再生を続ける。
 @MainActor
 @Observable
 final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate {
-    private(set) var isSupported = AVPictureInPictureController.isPictureInPictureSupported()
-    /// PiP 実行中か（ボタンのアイコン切替に使う）
-    private(set) var isActive = false
-    /// PiP を実際に開始できる状態か（映像トラック・layer 準備が整っているか）
-    private(set) var isPossible = false
+    /// 他のアプリやホーム画面へ移ったときに自動で PiP を開始するか（UserDefaults に永続化）。
+    /// 未保存の初期値はオンで、従来の自動 PiP と同じ動きにする。
+    var isAutoPiPEnabled: Bool = UserDefaults.standard.object(forKey: "isAutoPiPEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(isAutoPiPEnabled, forKey: "isAutoPiPEnabled")
+            // 再生中の切り替えもその場で効かせる
+            updateController()
+        }
+    }
 
+    @ObservationIgnored private weak var playerLayer: AVPlayerLayer?
     @ObservationIgnored private var controller: AVPictureInPictureController?
-    @ObservationIgnored private var possibleObservation: NSKeyValueObservation?
     @ObservationIgnored private var returnStopPolicy = PiPReturnStopPolicy()
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
@@ -90,40 +93,41 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
     /// AVPlayerLayer 生成後に PiP コントローラを構築する。同一 layer に対しては再構築しない。
     func configure(with layer: AVPlayerLayer) {
-        guard isSupported, controller?.playerLayer !== layer else { return }
-        guard let pipController = AVPictureInPictureController(playerLayer: layer) else { return }
+        guard playerLayer !== layer else { return }
+        playerLayer = layer
+        controller = nil
+        updateController()
+    }
+
+    /// 設定に応じて PiP コントローラの有無を合わせる。
+    /// オフではコントローラを持たない（canStartPictureInPictureAutomaticallyFromInline を
+    /// false にしても audiovisualBackgroundPlaybackPolicy により PiP が始まるため）。
+    private func updateController() {
+        guard isAutoPiPEnabled else {
+            if controller?.isPictureInPictureActive == true {
+                controller?.stopPictureInPicture()
+            }
+            controller = nil
+            return
+        }
+        guard controller == nil, let playerLayer,
+              let pipController = AVPictureInPictureController(playerLayer: playerLayer) else { return }
         pipController.delegate = self
         // アプリがバックグラウンドへ移行した際に自動で PiP を開始する
         pipController.canStartPictureInPictureAutomaticallyFromInline = true
-        possibleObservation = pipController.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] observed, _ in
-            let possible = observed.isPictureInPicturePossible
-            Task { @MainActor in self?.isPossible = possible }
-        }
         controller = pipController
-    }
-
-    /// 手動 PiP ボタンから呼ぶ。実行中なら停止、そうでなければ開始する。
-    func toggle() {
-        guard let controller else { return }
-        if controller.isPictureInPictureActive {
-            controller.stopPictureInPicture()
-        } else {
-            controller.startPictureInPicture()
-        }
     }
 
     // MARK: - AVPictureInPictureControllerDelegate
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
-            self.isActive = true
             self.returnStopPolicy.piPDidStart(appInBackground: UIApplication.shared.applicationState == .background)
         }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
-            self.isActive = false
             self.returnStopPolicy.piPDidStop()
         }
     }
