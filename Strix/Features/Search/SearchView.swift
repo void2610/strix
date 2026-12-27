@@ -74,11 +74,14 @@ final class SearchViewModel {
     /// 先頭の sleep がデバウンスを兼ねる（連続入力中はキャンセルされ通信が走らない）。
     func loadSuggestions(_ query: String) async {
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { suggestions = []; return }
+        guard !q.isEmpty, q != lastQuery else {
+            suggestions = []
+            return
+        }
         try? await Task.sleep(for: .milliseconds(200))
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, q != lastQuery else { return }
         let list = (try? await client.searchSuggestions(q)) ?? []
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, q != lastQuery else { return }
         suggestions = list
     }
 
@@ -130,16 +133,18 @@ struct SearchView: View {
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $query, prompt: "動画を検索")
             .searchSuggestions {
-                ForEach(vm.suggestions, id: \.self) { suggestion in
-                    Label(suggestion, systemImage: "magnifyingglass")
-                        .searchCompletion(suggestion)
+                ForEach(Array(vm.suggestions.enumerated()), id: \.offset) { index, suggestion in
+                    Button {
+                        submitSearch(suggestion)
+                    } label: {
+                        Label(suggestion, systemImage: "magnifyingglass")
+                    }
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("search.suggestion.\(index)")
                 }
             }
             .onSubmit(of: .search) {
-                Task {
-                    await vm.search(query)
-                    saveSearchHistory(query)
-                }
+                submitSearch(query)
             }
             .task(id: query) {
                 await vm.loadSuggestions(query)
@@ -158,20 +163,34 @@ struct SearchView: View {
         }
     }
 
+    // MARK: - 検索実行
+
+    /// サジェスト・検索履歴・キーボード検索のすべてを共通経路で実行する。
+    /// `isPresented = false` にすると UISearchController が query を空に戻して結果が消えるため、
+    /// サジェスト配列を空にしてキーボードのみ閉じることで検索欄の文面と検索結果を維持する。
+    private func submitSearch(_ rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        vm.suggestions = []
+        query = trimmed
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        saveSearchHistory(trimmed)
+        Task { await vm.search(trimmed) }
+    }
+
     // MARK: - 検索履歴リスト
 
     private var historyList: some View {
         List {
             Section {
-                ForEach(searchHistory) { entry in
+                ForEach(Array(searchHistory.enumerated()), id: \.element.id) { index, entry in
                     Button {
-                        query = entry.query
-                        Task { await vm.search(entry.query) }
-                        saveSearchHistory(entry.query)
+                        submitSearch(entry.query)
                     } label: {
                         Label(entry.query, systemImage: "clock.arrow.circlepath")
                     }
                     .foregroundStyle(.primary)
+                    .accessibilityIdentifier("search.history.\(index)")
                 }
                 .onDelete(perform: deleteHistory)
             } header: {
@@ -215,6 +234,7 @@ struct SearchView: View {
             }
         }
         .listStyle(.plain)
+        .accessibilityIdentifier("search.resultsList")
     }
 
     // MARK: - 検索履歴の永続化
