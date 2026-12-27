@@ -26,13 +26,22 @@ final class HomeViewModel {
 
     private let client: ContentClient
     private let accountClient: AccountClient
+    private let isSignedIn: () -> Bool
+    private let defaults: UserDefaults
     /// ロード世代カウンター。reload() のたびにインクリメントし、
     /// 古い世代のタスクが結果を書き込むのを防ぐ。
     private var loadGeneration = 0
 
-    init(client: ContentClient = .live, accountClient: AccountClient = .live) {
+    init(
+        client: ContentClient = .live,
+        accountClient: AccountClient = .live,
+        isSignedIn: @escaping () -> Bool = { AuthState.shared.isSignedIn },
+        defaults: UserDefaults = .standard
+    ) {
         self.client = client
         self.accountClient = accountClient
+        self.isSignedIn = isSignedIn
+        self.defaults = defaults
     }
 
     func load(modelContext: ModelContext) async {
@@ -60,12 +69,14 @@ final class HomeViewModel {
 
     /// PinnedPlaylist の変更後にネットワーク通信なしで再フィルタリングする
     func refilterPlaylists(modelContext: ModelContext) {
-        let hasCustomized = UserDefaults.standard.bool(forKey: "hasCustomizedHomePlaylists")
+        let hasCustomized = defaults.bool(forKey: "hasCustomizedHomePlaylists")
         if hasCustomized {
             let descriptor = FetchDescriptor<PinnedPlaylist>(sortBy: [SortDescriptor(\.sortOrder)])
             let pinned = (try? modelContext.fetch(descriptor)) ?? []
-            let pinnedIds = Set(pinned.map(\.playlistId))
-            quickPlaylists = allPlaylists.filter { pinnedIds.contains($0.playlistId) }
+            let pinnedNormalizedIds = Set(pinned.map { AccountClient.normalizePlaylistId($0.playlistId) })
+            quickPlaylists = allPlaylists.filter {
+                pinnedNormalizedIds.contains(AccountClient.normalizePlaylistId($0.playlistId))
+            }
         } else {
             quickPlaylists = allPlaylists
         }
@@ -93,7 +104,7 @@ final class HomeViewModel {
     }
 
     private func loadFeed(generation: Int) async {
-        guard !UserDefaults.standard.bool(forKey: "disableRecommendations") else { return }
+        guard !defaults.bool(forKey: "disableRecommendations") else { return }
         strixLog("loadFeed 開始 gen=\(generation) current=\(loadGeneration)")
         do {
             let (result, token) = try await client.fetchHome()
@@ -112,11 +123,11 @@ final class HomeViewModel {
         var items = [YTPlaylist(playlistId: PinnedPlaylist.downloadsId, title: "ダウンロード")]
         defer {
             if generation == loadGeneration {
-                allPlaylists = items
+                allPlaylists = AccountClient.deduplicatePlaylists(items)
                 refilterPlaylists(modelContext: modelContext)
             }
         }
-        guard AuthState.shared.isSignedIn else { return }
+        guard isSignedIn() else { return }
         guard let library = try? await accountClient.fetchLibrary() else { return }
         if let wl = library.watchLater { items.append(wl) }
         if let likes = library.likes { items.append(likes) }
@@ -208,6 +219,7 @@ struct HomeView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
+                .accessibilityIdentifier("home.editPlaylistsButton")
                 .padding(.trailing, 16)
             }
 
@@ -224,6 +236,7 @@ struct HomeView: View {
                             PlaylistCircleItem(playlist: playlist)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.playlist.\(playlist.playlistId)")
                     }
                 }
                 .padding(.horizontal, 16)
@@ -294,11 +307,11 @@ private struct PlaylistCircleItem: View {
 
     /// プレイリスト ID に対応するシステムアイコン
     private var systemIcon: String? {
-        switch playlist.playlistId {
-        case "VLWL": return "bookmark.fill"
-        case "VLLL": return "hand.thumbsup.fill"
+        switch AccountClient.normalizePlaylistId(playlist.playlistId) {
+        case "WL": return "bookmark.fill"
+        case "LL": return "hand.thumbsup.fill"
         case PinnedPlaylist.downloadsId: return "arrow.down.circle.fill"
-        default:     return nil
+        default: return nil
         }
     }
 
