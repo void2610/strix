@@ -434,18 +434,27 @@ extension YouTubeClient {
         return nil
     }
 
-    /// adaptiveFormats から音声のみモードで使う URL を選ぶ。
+    /// adaptiveFormats から音声のみモード・ダウンロードで使う URL を選ぶ。
     /// AVPlayer は opus (audio/webm) をデコードできないため AAC (audio/mp4) に限定し、
-    /// その中で最高ビットレートのものを返す。
+    /// 元の音声を最優先して、その中で非 DRC・最高ビットレートのものを返す。
     /// url を持たない（signatureCipher のみの）フォーマットは再生できないので除外する。
     static func selectAudioOnlyURL(from adaptiveFormats: [[String: Any]]) -> URL? {
         let playableAudioFormats = adaptiveFormats.filter {
             ($0["mimeType"] as? String)?.hasPrefix("audio/mp4") == true && $0["url"] is String
         }
-        // DRC（音量の自動平準化）版は同じ itag で僅かに高ビットレートになり得るが、ダイナミックレンジが潰れるため通常版を優先する
-        let nonDrcFormats = playableAudioFormats.filter { $0["isDrc"] as? Bool != true }
-        let candidates = nonDrcFormats.isEmpty ? playableAudioFormats : nonDrcFormats
-        let best = candidates.max(by: { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) })
+        func score(_ format: [String: Any]) -> (Int, Int, Int) {
+            let track = format["audioTrack"] as? [String: Any]
+            let rank = OriginalAudioTrack.rank(
+                xtags: format["xtags"] as? String,
+                name: track?["displayName"] as? String,
+                audioContentId: track?["id"] as? String,
+                isDefault: track?["audioIsDefault"] as? Bool ?? false
+            )
+            // DRC（音量の自動平準化）版は同じ itag で僅かに高ビットレートになり得るが、ダイナミックレンジが潰れるため通常版を優先する
+            let isNonDrc = format["isDrc"] as? Bool != true
+            return (rank, isNonDrc ? 1 : 0, format["bitrate"] as? Int ?? 0)
+        }
+        let best = playableAudioFormats.max(by: { score($0) < score($1) })
         guard let urlStr = best?["url"] as? String else { return nil }
         return URL(string: urlStr)
     }

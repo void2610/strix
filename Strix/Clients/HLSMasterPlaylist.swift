@@ -65,6 +65,30 @@ struct HLSMasterPlaylist: Sendable {
         let autoselect: Bool
         let uri: URL?
         let rawLine: String
+        /// YouTube 独自属性 `YT-EXT-XTAGS`（元の音声か吹き替えかの印を含む）
+        var xtags: String? = nil
+        /// YouTube 独自属性 `YT-EXT-AUDIO-CONTENT-ID`（例: "ja.4"）
+        var audioContentId: String? = nil
+
+        /// 元の音声としての優先順位（大きいほど優先）
+        var originalRank: Int {
+            OriginalAudioTrack.rank(xtags: xtags, name: name, audioContentId: audioContentId, isDefault: isDefault)
+        }
+
+        /// 元の音声か吹き替えかの印が付いているか
+        var hasOriginalMark: Bool {
+            OriginalAudioTrack.hasMark(xtags: xtags, name: name, audioContentId: audioContentId)
+        }
+
+        /// 元の音声の印が付いているか
+        var isOriginalAudio: Bool {
+            OriginalAudioTrack.isOriginal(xtags: xtags, name: name, audioContentId: audioContentId)
+        }
+
+        /// 吹き替えの印が付いているか
+        var isDubbedAudio: Bool {
+            OriginalAudioTrack.isDubbed(xtags: xtags, name: name, audioContentId: audioContentId)
+        }
 
         /// `URI="..."` を解決済み絶対 URL に差し替えた `#EXT-X-MEDIA` 行を返す。
         func resolvedRawLine() -> String {
@@ -101,7 +125,7 @@ struct HLSMasterPlaylist: Sendable {
     let mediaTracks: [MediaTrack]
     let variants: [VideoVariant]
 
-    /// 音声のみモードで再生する音声専用プレイリスト URL（高音質 AAC-LC / 非 DRC 優先）。
+    /// 音声のみモードで再生する音声専用プレイリスト URL（元の音声を最優先し、その中で高音質 AAC-LC / 非 DRC 優先）。
     /// `TYPE=AUDIO` の URI 付きトラックが存在しない場合は `nil`。
     var preferredAudioOnlyURL: URL? {
         let audioTracks = mediaTracks.filter {
@@ -151,15 +175,22 @@ struct HLSMasterPlaylist: Sendable {
         return fixed.min()
     }
 
+    /// 吹き替えの印が付いた音声があるか（無い動画では従来のマスターをそのまま使う）。
+    var hasMarkedAudioTracks: Bool {
+        mediaTracks.contains { $0.type.uppercased() == "AUDIO" && $0.hasOriginalMark }
+    }
+
     /// 選択した 1 本のバリアントと、それが参照する `#EXT-X-MEDIA` のみを残したフィルタ済みマスター M3U8 を生成する。
+    /// 同じ音声グループに複数言語が並ぶため、音声は元の音声の 1 本だけに絞る。
     func filteredMasterPlaylist(for variant: VideoVariant) -> String {
         var lines: [String] = ["#EXTM3U"]
         for header in headerLines where header != "#EXTM3U" {
             lines.append(header)
         }
+        let preferredAudio = variant.audioGroupId.flatMap { preferredAudioTrack(inGroup: $0) }
         for track in mediaTracks {
             let typeUpper = track.type.uppercased()
-            let matchesAudio = typeUpper == "AUDIO" && variant.audioGroupId == track.groupId
+            let matchesAudio = typeUpper == "AUDIO" && track == preferredAudio
             let matchesSubtitles = typeUpper == "SUBTITLES" && variant.subtitlesGroupId == track.groupId
             if matchesAudio || matchesSubtitles {
                 lines.append(track.resolvedRawLine())
@@ -168,6 +199,68 @@ struct HLSMasterPlaylist: Sendable {
         lines.append(variant.rawStreamInfLine)
         lines.append(variant.uri.absoluteString)
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 自動画質用に、音声をグループごとに元の音声 1 本へ絞ったマスター M3U8。
+    /// 音声グループが言語ごとに分かれていて元の音声の印が付いたグループが 1 つでもあれば、
+    /// 吹き替えの音声しか無いグループを参照するバリアントも除外する（音声を持たないバリアントや、全部外れて空になる場合は残す）。
+    /// 吹き替えの印が無い動画では `nil` を返し、呼び出し側は元のマスターをそのまま使う。
+    func originalAudioMasterPlaylist() -> String? {
+        guard hasMarkedAudioTracks else { return nil }
+        var lines: [String] = ["#EXTM3U"]
+        for header in headerLines where header != "#EXTM3U" {
+            lines.append(header)
+        }
+        var preferredByGroup: [String: MediaTrack] = [:]
+        for track in mediaTracks where track.type.uppercased() == "AUDIO" {
+            if preferredByGroup[track.groupId] == nil {
+                preferredByGroup[track.groupId] = preferredAudioTrack(inGroup: track.groupId)
+            }
+        }
+        let hasOriginalAudioGroup = preferredByGroup.values.contains { $0.isOriginalAudio }
+        let dubbedOnlyGroupIds = Set(preferredByGroup.compactMap { groupId, preferred in
+            preferred.isDubbedAudio ? groupId : nil
+        })
+        let keptVariants: [VideoVariant]
+        let excludedAudioGroupIds: Set<String>
+        if hasOriginalAudioGroup, !dubbedOnlyGroupIds.isEmpty {
+            let filtered = variants.filter { variant in
+                guard let audioGroupId = variant.audioGroupId else { return true }
+                return !dubbedOnlyGroupIds.contains(audioGroupId)
+            }
+            if filtered.isEmpty {
+                keptVariants = variants
+                excludedAudioGroupIds = []
+            } else {
+                keptVariants = filtered
+                excludedAudioGroupIds = dubbedOnlyGroupIds
+            }
+        } else {
+            keptVariants = variants
+            excludedAudioGroupIds = []
+        }
+        for track in mediaTracks {
+            if track.type.uppercased() == "AUDIO" {
+                if !excludedAudioGroupIds.contains(track.groupId),
+                   track == preferredByGroup[track.groupId] {
+                    lines.append(track.resolvedRawLine())
+                }
+            } else {
+                lines.append(track.resolvedRawLine())
+            }
+        }
+        for variant in keptVariants {
+            lines.append(variant.rawStreamInfLine)
+            lines.append(variant.uri.absoluteString)
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 音声グループの中で再生すべき 1 本（元の音声を最優先し、その中で従来の音質順）。
+    private func preferredAudioTrack(inGroup groupId: String) -> MediaTrack? {
+        mediaTracks
+            .filter { $0.type.uppercased() == "AUDIO" && $0.groupId == groupId }
+            .max { audioScore(for: $0) < audioScore(for: $1) }
     }
 
     // MARK: - ネットワーク取得
@@ -249,7 +342,9 @@ struct HLSMasterPlaylist: Sendable {
                         isDefault: attrs["DEFAULT"]?.uppercased() == "YES",
                         autoselect: attrs["AUTOSELECT"]?.uppercased() == "YES",
                         uri: uri,
-                        rawLine: line
+                        rawLine: line,
+                        xtags: attrs["YT-EXT-XTAGS"],
+                        audioContentId: attrs["YT-EXT-AUDIO-CONTENT-ID"]
                     ))
                 }
                 index += 1
@@ -372,7 +467,7 @@ struct HLSMasterPlaylist: Sendable {
 
     // MARK: - スコアリング
 
-    private func audioScore(for track: MediaTrack) -> (Int, Int, Int, Int, Int) {
+    private func audioScore(for track: MediaTrack) -> (Int, Int, Int, Int, Int, Int) {
         let isNonDRC = !(track.groupId.localizedCaseInsensitiveContains("drc")
             || (track.name?.localizedCaseInsensitiveContains("drc") ?? false))
         let associated = variants.filter { $0.audioGroupId == track.groupId }
@@ -380,6 +475,7 @@ struct HLSMasterPlaylist: Sendable {
         let numericGroup = Int(track.groupId) ?? -1
         let maxBandwidth = associated.map(\.bandwidth).max() ?? 0
         return (
+            track.originalRank,
             isNonDRC ? 1 : 0,
             hasAACLC ? 1 : 0,
             track.isDefault ? 1 : 0,
@@ -388,11 +484,19 @@ struct HLSMasterPlaylist: Sendable {
         )
     }
 
-    private func variantScore(for variant: VideoVariant) -> (Int, Int, Double, Int) {
+    private func variantScore(for variant: VideoVariant) -> (Int, Int, Int, Double, Int) {
         let hasHighQualityAudio = variant.codecs.localizedCaseInsensitiveContains("mp4a.40.2")
             || variant.audioGroupId == "234"
         let isNonDRC = !(variant.audioGroupId?.localizedCaseInsensitiveContains("drc") ?? false)
+        // 音声グループが言語ごとに分かれている場合は、元の音声のグループを優先する
+        let groupRank = variant.audioGroupId.flatMap { groupId in
+            mediaTracks
+                .filter { $0.type.uppercased() == "AUDIO" && $0.groupId == groupId }
+                .map(\.originalRank)
+                .max()
+        } ?? 2
         return (
+            groupRank,
             hasHighQualityAudio ? 1 : 0,
             isNonDRC ? 1 : 0,
             variant.frameRate,
@@ -429,6 +533,13 @@ final class HLSFilteredMasterLoader: NSObject, AVAssetResourceLoaderDelegate {
         let m3u8 = master.filteredMasterPlaylist(for: variant)
         let asset = makeAsset(filteredMasterM3U8: m3u8, quality: variant.quality ?? .auto)
         return AVPlayerItem(asset: asset)
+    }
+
+    /// 自動画質（ABR を保ったまま元の音声だけに絞ったマスター）のアイテム。
+    /// 吹き替えの印が無い動画では `nil`。
+    static func makeOriginalAudioPlayerItem(master: HLSMasterPlaylist) -> AVPlayerItem? {
+        guard let m3u8 = master.originalAudioMasterPlaylist() else { return nil }
+        return AVPlayerItem(asset: makeAsset(filteredMasterM3U8: m3u8, quality: .auto))
     }
 
     func resourceLoader(
