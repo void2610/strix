@@ -19,8 +19,6 @@ struct YouTubeClient {
 struct VideoInfo {
     /// 主ストリーム URL（HLS = 音声込みの完結ストリーム）
     let streamURL: URL
-    /// 音声のみストリーム URL（adaptive formats から取得、nil なら通常のみ）
-    let audioOnlyURL: URL?
     let title: String
     let thumbnailURL: String
     let channelId: String?
@@ -149,7 +147,7 @@ extension YouTubeClient {
               let streamURL = URL(string: hlsString) else {
             throw YouTubeClientError.streamNotFound
         }
-        return VideoInfo(streamURL: streamURL, audioOnlyURL: meta.audioOnlyURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
+        return VideoInfo(streamURL: streamURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
                          channelId: meta.channelId, channelName: meta.channelName, channelAvatarURL: meta.channelAvatarURL,
                          playbackTrackingURLs: meta.trackingURLs, storyboard: extractStoryboard(from: json))
     }
@@ -229,7 +227,7 @@ extension YouTubeClient {
               let streamURL = URL(string: hlsString) else {
             throw YouTubeClientError.streamNotFound
         }
-        return VideoInfo(streamURL: streamURL, audioOnlyURL: meta.audioOnlyURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
+        return VideoInfo(streamURL: streamURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
                          channelId: meta.channelId, channelName: meta.channelName, channelAvatarURL: meta.channelAvatarURL,
                          playbackTrackingURLs: meta.trackingURLs, storyboard: extractStoryboard(from: json))
     }
@@ -258,7 +256,7 @@ extension YouTubeClient {
         // HLS（稀に WEB でも返る場合がある）
         if let hlsString = streamingData?["hlsManifestUrl"] as? String,
            let streamURL = URL(string: hlsString) {
-            return VideoInfo(streamURL: streamURL, audioOnlyURL: meta.audioOnlyURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
+            return VideoInfo(streamURL: streamURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
                              channelId: meta.channelId, channelName: meta.channelName, channelAvatarURL: meta.channelAvatarURL,
                              playbackTrackingURLs: meta.trackingURLs)
         }
@@ -266,7 +264,7 @@ extension YouTubeClient {
         // combined formats（audio+video 一体型、最も再生しやすい）
         if let formats = streamingData?["formats"] as? [[String: Any]] {
             if let best = formats.last, let urlStr = best["url"] as? String, let streamURL = URL(string: urlStr) {
-                return VideoInfo(streamURL: streamURL, audioOnlyURL: meta.audioOnlyURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
+                return VideoInfo(streamURL: streamURL, title: meta.title, thumbnailURL: meta.thumbnailURL,
                                  channelId: meta.channelId, channelName: meta.channelName, channelAvatarURL: meta.channelAvatarURL,
                                  playbackTrackingURLs: meta.trackingURLs)
             }
@@ -362,9 +360,9 @@ extension YouTubeClient {
         return json
     }
 
-    /// レスポンスからタイトル・サムネイル・チャンネル情報・音声 URL・トラッキング URL を抽出する
+    /// レスポンスからタイトル・サムネイル・チャンネル情報・トラッキング URL を抽出する
     private static func extractVideoMeta(from json: [String: Any], videoID: String)
-        -> (title: String, thumbnailURL: String, channelId: String?, channelName: String?, channelAvatarURL: URL?, audioOnlyURL: URL?, trackingURLs: PlaybackTrackingURLs?) {
+        -> (title: String, thumbnailURL: String, channelId: String?, channelName: String?, channelAvatarURL: URL?, trackingURLs: PlaybackTrackingURLs?) {
         let videoDetails = json["videoDetails"] as? [String: Any]
         let title = videoDetails?["title"] as? String ?? videoID
         let thumbnails = (videoDetails?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
@@ -389,13 +387,7 @@ extension YouTubeClient {
             channelAvatarURL = ContentClient.findAvatarURL(in: json)
         }
 
-        // 音声のみ URL: adaptiveFormats から AVPlayer で再生可能な audio を取得
-        var audioOnlyURL: URL? = nil
-        if let adaptiveFormats = (json["streamingData"] as? [String: Any])?["adaptiveFormats"] as? [[String: Any]] {
-            audioOnlyURL = selectAudioOnlyURL(from: adaptiveFormats)
-        }
-
-        return (title, thumbnailURL, channelId, channelName, channelAvatarURL, audioOnlyURL, extractTrackingURLs(from: json))
+        return (title, thumbnailURL, channelId, channelName, channelAvatarURL, extractTrackingURLs(from: json))
     }
 
     static func extractStoryboard(from json: [String: Any]) -> Storyboard? {
@@ -456,16 +448,6 @@ extension YouTubeClient {
         let best = candidates.max(by: { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) })
         guard let urlStr = best?["url"] as? String else { return nil }
         return URL(string: urlStr)
-    }
-
-    /// googlevideo のストリーム URL 一覧から音声のみモードで使う URL を選ぶ（WebPage フォールバック用）。
-    /// selectAudioOnlyURL と同じ基準で、AVPlayer がデコードできない opus (audio/webm) は選ばず
-    /// AAC (audio/mp4) に限定する。mime パラメータは URL エンコードされている場合がある。
-    static func selectMp4AudioURL(fromStreamURLs streams: [String]) -> URL? {
-        let urlStr = streams.first {
-            $0.contains("mime=audio%2Fmp4") || $0.contains("mime=audio/mp4")
-        }
-        return urlStr.flatMap { URL(string: $0) }
     }
 }
 
@@ -646,9 +628,8 @@ private final class WebPagePlayerDelegate: NSObject, WKNavigationDelegate {
                 }
 
                 if let urlStr = selectedURL, let streamURL = URL(string: urlStr) {
-                    let audioURL = YouTubeClient.selectMp4AudioURL(fromStreamURLs: streams)
                     self.resolve(with: .success(VideoInfo(
-                        streamURL: streamURL, audioOnlyURL: audioURL,
+                        streamURL: streamURL,
                         title: title, thumbnailURL: thumbnail,
                         channelId: nil, channelName: nil,
                         channelAvatarURL: nil, playbackTrackingURLs: nil
@@ -658,9 +639,8 @@ private final class WebPagePlayerDelegate: NSObject, WKNavigationDelegate {
 
                 // combined がない場合は最後の数回で adaptive にフォールバック
                 if attempt >= maxAttempts - 2, let firstURL = streams.first, let streamURL = URL(string: firstURL) {
-                    let audioURL = YouTubeClient.selectMp4AudioURL(fromStreamURLs: streams)
                     self.resolve(with: .success(VideoInfo(
-                        streamURL: streamURL, audioOnlyURL: audioURL,
+                        streamURL: streamURL,
                         title: title, thumbnailURL: thumbnail,
                         channelId: nil, channelName: nil,
                         channelAvatarURL: nil, playbackTrackingURLs: nil

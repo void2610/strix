@@ -96,7 +96,7 @@ struct PlayerContainerView: View {
 
     private func dismissPlayer() {
         vm.savePlaybackPosition(modelContext: modelContext)
-        vm.player?.pause()
+        vm.cleanup()
         NowPlayingManager.shared.stop()
         vm = PlayerViewModel()
         coordinator.dismiss()

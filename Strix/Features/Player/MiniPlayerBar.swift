@@ -8,6 +8,7 @@
 import SwiftUI
 import AVFoundation
 import UIKit
+import NukeUI
 
 // MARK: - ミニプレイヤー用の軽量映像ビュー
 
@@ -114,7 +115,9 @@ struct MiniPlayerView: View {
             let displayY = baseY + rubberBand(totalY, min: minOY, max: maxOY)
 
             Group {
-                if let player = vm.player {
+                if vm.isAudioOnly {
+                    miniAudioOnlyArtwork
+                } else if let player = vm.player {
                     MiniPlayerVideoView(player: player)
                 } else {
                     Color.black
@@ -161,6 +164,30 @@ struct MiniPlayerView: View {
             .onTapGesture(perform: onTap)
         }
         .ignoresSafeArea()
+    }
+
+    private var miniAudioOnlyArtwork: some View {
+        ZStack {
+            Color(white: 0.12)
+            if let urlStr = vm.videoInfo?.thumbnailURL, !urlStr.isEmpty, let url = URL(string: urlStr) {
+                LazyImage(url: url) { state in
+                    if let image = state.image {
+                        image.resizable().scaledToFill()
+                    } else {
+                        miniAudioOnlyPlaceholder
+                    }
+                }
+            } else {
+                miniAudioOnlyPlaceholder
+            }
+        }
+        .accessibilityIdentifier("miniPlayer.audioOnlyArtwork")
+    }
+
+    private var miniAudioOnlyPlaceholder: some View {
+        Image(systemName: "waveform")
+            .font(.system(size: 28, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.85))
     }
 
     private func rubberBand(_ value: CGFloat, min lo: CGFloat, max hi: CGFloat) -> CGFloat {

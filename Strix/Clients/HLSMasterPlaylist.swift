@@ -1,0 +1,389 @@
+//
+//  HLSMasterPlaylist.swift
+//  Strix
+//
+//  HLS マスタープレイリスト（M3U8）の解析・音声専用プレイリスト抽出・画質別バリアント選択を担う共通型。
+//
+
+import Foundation
+
+/// 動画画質の設定値（`auto` は AVPlayer 標準の ABR）。
+enum VideoQuality: Int, CaseIterable, Identifiable, Comparable, Sendable {
+    case auto = 0
+    case p144 = 144
+    case p240 = 240
+    case p360 = 360
+    case p480 = 480
+    case p720 = 720
+    case p1080 = 1080
+
+    var id: Int { rawValue }
+
+    var displayName: String {
+        self == .auto ? "自動" : "\(rawValue)p"
+    }
+
+    var accessibilitySuffix: String {
+        self == .auto ? "auto" : "\(rawValue)"
+    }
+
+    /// 固定画質の候補一覧（高画質順）
+    static let fixedQualities: [VideoQuality] = [.p1080, .p720, .p480, .p360, .p240, .p144]
+
+    static func < (lhs: VideoQuality, rhs: VideoQuality) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    /// 解像度の短辺（px）を標準画質段階へ分類する。
+    /// 縦動画（例: 720x1280）でも短辺 720 → 720p として扱う。
+    static func from(shortSide: Int) -> VideoQuality? {
+        guard shortSide > 0 else { return nil }
+        switch shortSide {
+        case ..<192: return .p144
+        case 192..<300: return .p240
+        case 300..<420: return .p360
+        case 420..<600: return .p480
+        case 600..<900: return .p720
+        case 900..<1260: return .p1080
+        default: return nil
+        }
+    }
+}
+
+/// HLS マスタープレイリスト（M3U8）の解析結果。
+/// 音声のみモード（#46）と画質固定モード（#51）の両方から利用する。
+struct HLSMasterPlaylist: Sendable {
+
+    struct MediaTrack: Equatable, Sendable {
+        let type: String
+        let groupId: String
+        let name: String?
+        let language: String?
+        let isDefault: Bool
+        let autoselect: Bool
+        let uri: URL?
+        let rawLine: String
+
+        /// `URI="..."` を解決済み絶対 URL に差し替えた `#EXT-X-MEDIA` 行を返す。
+        func resolvedRawLine() -> String {
+            guard let uri else { return rawLine }
+            return HLSMasterPlaylist.replacingURIAttribute(in: rawLine, with: uri.absoluteString)
+        }
+    }
+
+    struct VideoVariant: Equatable, Sendable {
+        let bandwidth: Int
+        let averageBandwidth: Int?
+        let codecs: String
+        let width: Int
+        let height: Int
+        let frameRate: Double
+        let audioGroupId: String?
+        let subtitlesGroupId: String?
+        let uri: URL
+        let rawStreamInfLine: String
+
+        var shortSide: Int { min(width, height) }
+
+        var quality: VideoQuality? { VideoQuality.from(shortSide: shortSide) }
+
+        /// AVFoundation で安全に再生できる映像バリアントか（avc1 を含み vp09 を除外）
+        var isPlayableVideoVariant: Bool {
+            let lower = codecs.lowercased()
+            guard !lower.contains("vp09"), lower.contains("avc1") else { return false }
+            return quality != nil
+        }
+    }
+
+    let headerLines: [String]
+    let mediaTracks: [MediaTrack]
+    let variants: [VideoVariant]
+
+    /// 音声のみモードで再生する音声専用プレイリスト URL（高音質 AAC-LC / 非 DRC 優先）。
+    /// `TYPE=AUDIO` の URI 付きトラックが存在しない場合は `nil`。
+    var preferredAudioOnlyURL: URL? {
+        let audioTracks = mediaTracks.filter {
+            $0.type.uppercased() == "AUDIO" && $0.uri != nil
+        }
+        guard !audioTracks.isEmpty else { return nil }
+
+        let best = audioTracks.max { lhs, rhs in
+            audioScore(for: lhs) < audioScore(for: rhs)
+        }
+        return best?.uri
+    }
+
+    /// 再生可能な画質ごとの代表バリアント（vp09 除外・高音質音声 / 高 fps / 高ビットレート優先）。
+    var representativeVariantsByQuality: [VideoQuality: VideoVariant] {
+        var result: [VideoQuality: VideoVariant] = [:]
+        for variant in variants where variant.isPlayableVideoVariant {
+            guard let quality = variant.quality else { continue }
+            if let existing = result[quality] {
+                if variantScore(for: variant) > variantScore(for: existing) {
+                    result[quality] = variant
+                }
+            } else {
+                result[quality] = variant
+            }
+        }
+        return result
+    }
+
+    /// この動画で利用可能な固定画質一覧（高画質順）。
+    var availableQualities: [VideoQuality] {
+        representativeVariantsByQuality.keys.sorted(by: >)
+    }
+
+    /// 指定画質に対するフォールバック後の適用画質を解決する。
+    /// 「指定画質以下で最高 → 無ければ最小」を返す。`.auto` または候補が空なら `nil`。
+    static func resolveQuality(requested: VideoQuality, available: [VideoQuality]) -> VideoQuality? {
+        guard requested != .auto else { return nil }
+        let fixed = available.filter { $0 != .auto }
+        guard !fixed.isEmpty else { return nil }
+        if fixed.contains(requested) {
+            return requested
+        }
+        if let lowerOrEqualBest = fixed.filter({ $0 <= requested }).max() {
+            return lowerOrEqualBest
+        }
+        return fixed.min()
+    }
+
+    /// 選択した 1 本のバリアントと、それが参照する `#EXT-X-MEDIA` のみを残したフィルタ済みマスター M3U8 を生成する。
+    func filteredMasterPlaylist(for variant: VideoVariant) -> String {
+        var lines: [String] = ["#EXTM3U"]
+        for header in headerLines where header != "#EXTM3U" {
+            lines.append(header)
+        }
+        for track in mediaTracks {
+            let typeUpper = track.type.uppercased()
+            let matchesAudio = typeUpper == "AUDIO" && variant.audioGroupId == track.groupId
+            let matchesSubtitles = typeUpper == "SUBTITLES" && variant.subtitlesGroupId == track.groupId
+            if matchesAudio || matchesSubtitles {
+                lines.append(track.resolvedRawLine())
+            }
+        }
+        lines.append(variant.rawStreamInfLine)
+        lines.append(variant.uri.absoluteString)
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    // MARK: - ネットワーク取得
+
+    /// 再生開始を長く待たせないための短いタイムアウト付き URLSession
+    private static let fetchSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4.0
+        config.timeoutIntervalForResource = 5.0
+        return URLSession(configuration: config)
+    }()
+
+    /// URL からマスター M3U8 を取得してパースする。タイムアウトや失敗時は `nil`。
+    static func fetch(from url: URL, timeout: TimeInterval = 4.0) async -> HLSMasterPlaylist? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        do {
+            let (data, response) = try await fetchSession.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                strixLog("HLSMasterPlaylist 取得失敗: HTTP \(http.statusCode)")
+                return nil
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            guard text.contains("#EXTM3U") else { return nil }
+            return HLSMasterPlaylist(text: text, baseURL: url)
+        } catch {
+            strixLog("HLSMasterPlaylist 取得エラー: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    // MARK: - パーサー
+
+    init(text: String, baseURL: URL? = nil) {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalized
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        var headers: [String] = []
+        var parsedMedia: [MediaTrack] = []
+        var parsedVariants: [VideoVariant] = []
+
+        var index = 0
+        while index < rawLines.count {
+            let line = rawLines[index]
+            if line == "#EXTM3U"
+                || line.hasPrefix("#EXT-X-VERSION:")
+                || line == "#EXT-X-INDEPENDENT-SEGMENTS" {
+                headers.append(line)
+                index += 1
+                continue
+            }
+
+            if line.hasPrefix("#EXT-X-MEDIA:") {
+                let attrBody = String(line.dropFirst("#EXT-X-MEDIA:".count))
+                let attrs = Self.parseAttributes(attrBody)
+                if let type = attrs["TYPE"], let groupId = attrs["GROUP-ID"] {
+                    let uri = attrs["URI"].flatMap { Self.resolveURI($0, baseURL: baseURL) }
+                    parsedMedia.append(MediaTrack(
+                        type: type,
+                        groupId: groupId,
+                        name: attrs["NAME"],
+                        language: attrs["LANGUAGE"],
+                        isDefault: attrs["DEFAULT"]?.uppercased() == "YES",
+                        autoselect: attrs["AUTOSELECT"]?.uppercased() == "YES",
+                        uri: uri,
+                        rawLine: line
+                    ))
+                }
+                index += 1
+                continue
+            }
+
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                let attrBody = String(line.dropFirst("#EXT-X-STREAM-INF:".count))
+                let attrs = Self.parseAttributes(attrBody)
+                var uriIndex = index + 1
+                while uriIndex < rawLines.count, rawLines[uriIndex].hasPrefix("#") {
+                    uriIndex += 1
+                }
+                if uriIndex < rawLines.count,
+                   let uri = Self.resolveURI(rawLines[uriIndex], baseURL: baseURL) {
+                    let bandwidth = attrs["BANDWIDTH"].flatMap(Int.init) ?? 0
+                    let avgBandwidth = attrs["AVERAGE-BANDWIDTH"].flatMap(Int.init)
+                    let codecs = attrs["CODECS"] ?? ""
+                    let (width, height) = Self.parseResolution(attrs["RESOLUTION"])
+                    let frameRate = attrs["FRAME-RATE"].flatMap(Double.init) ?? 0
+                    parsedVariants.append(VideoVariant(
+                        bandwidth: bandwidth,
+                        averageBandwidth: avgBandwidth,
+                        codecs: codecs,
+                        width: width,
+                        height: height,
+                        frameRate: frameRate,
+                        audioGroupId: attrs["AUDIO"],
+                        subtitlesGroupId: attrs["SUBTITLES"],
+                        uri: uri,
+                        rawStreamInfLine: line
+                    ))
+                    index = uriIndex + 1
+                    continue
+                }
+            }
+
+            index += 1
+        }
+
+        self.headerLines = headers
+        self.mediaTracks = parsedMedia
+        self.variants = parsedVariants
+    }
+
+    // MARK: - 属性パーサー & ヘルパー
+
+    /// `KEY=VALUE,KEY2="A,B"` 形式の属性リストを解析する（引用符内のカンマを保持する）。
+    static func parseAttributes(_ input: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var token = ""
+        var inQuotes = false
+        var escaped = false
+
+        func commitToken() {
+            let trimmed = token.trimmingCharacters(in: .whitespaces)
+            token = ""
+            guard let eqIndex = trimmed.firstIndex(of: "=") else { return }
+            let key = String(trimmed[..<eqIndex]).trimmingCharacters(in: .whitespaces).uppercased()
+            var value = String(trimmed[trimmed.index(after: eqIndex)...]).trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, value.first == "\"", value.last == "\"" {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !key.isEmpty {
+                result[key] = value
+            }
+        }
+
+        for ch in input {
+            if escaped {
+                token.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inQuotes {
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                token.append(ch)
+            } else if ch == "," && !inQuotes {
+                commitToken()
+            } else {
+                token.append(ch)
+            }
+        }
+        commitToken()
+        return result
+    }
+
+    private static func parseResolution(_ value: String?) -> (Int, Int) {
+        guard let value else { return (0, 0) }
+        let parts = value.lowercased().split(separator: "x")
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return (0, 0) }
+        return (w, h)
+    }
+
+    private static func resolveURI(_ raw: String, baseURL: URL?) -> URL? {
+        if let baseURL {
+            return URL(string: raw, relativeTo: baseURL)?.absoluteURL
+        }
+        return URL(string: raw)
+    }
+
+    /// `#EXT-X-MEDIA:...URI="..."` の `URI` 値だけを解決済み URL 文字列に差し替える。
+    private static func replacingURIAttribute(in line: String, with resolvedURI: String) -> String {
+        guard let uriKeyRange = line.range(of: "URI=\"") else { return line }
+        var cursor = uriKeyRange.upperBound
+        while cursor < line.endIndex {
+            if line[cursor] == "\"" {
+                var replaced = line
+                replaced.replaceSubrange(uriKeyRange.upperBound..<cursor, with: resolvedURI)
+                return replaced
+            }
+            cursor = line.index(after: cursor)
+        }
+        return line
+    }
+
+    // MARK: - スコアリング
+
+    private func audioScore(for track: MediaTrack) -> (Int, Int, Int, Int, Int) {
+        let isNonDRC = !(track.groupId.localizedCaseInsensitiveContains("drc")
+            || (track.name?.localizedCaseInsensitiveContains("drc") ?? false))
+        let associated = variants.filter { $0.audioGroupId == track.groupId }
+        let hasAACLC = associated.contains { $0.codecs.localizedCaseInsensitiveContains("mp4a.40.2") }
+        let numericGroup = Int(track.groupId) ?? -1
+        let maxBandwidth = associated.map(\.bandwidth).max() ?? 0
+        return (
+            isNonDRC ? 1 : 0,
+            hasAACLC ? 1 : 0,
+            track.isDefault ? 1 : 0,
+            numericGroup,
+            maxBandwidth
+        )
+    }
+
+    private func variantScore(for variant: VideoVariant) -> (Int, Int, Double, Int) {
+        let hasHighQualityAudio = variant.codecs.localizedCaseInsensitiveContains("mp4a.40.2")
+            || variant.audioGroupId == "234"
+        let isNonDRC = !(variant.audioGroupId?.localizedCaseInsensitiveContains("drc") ?? false)
+        return (
+            hasHighQualityAudio ? 1 : 0,
+            isNonDRC ? 1 : 0,
+            variant.frameRate,
+            variant.bandwidth
+        )
+    }
+}

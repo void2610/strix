@@ -57,6 +57,14 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
         }
     }
 
+    /// 音声のみモード中は映像トラックが無いため PiP を無効化する
+    var isAudioOnly: Bool = false {
+        didSet {
+            guard isAudioOnly != oldValue else { return }
+            updateController()
+        }
+    }
+
     @ObservationIgnored private weak var playerLayer: AVPlayerLayer?
     @ObservationIgnored private var controller: AVPictureInPictureController?
     @ObservationIgnored private var returnStopPolicy = PiPReturnStopPolicy()
@@ -103,7 +111,7 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
     /// オフではコントローラを持たない（canStartPictureInPictureAutomaticallyFromInline を
     /// false にしても audiovisualBackgroundPlaybackPolicy により PiP が始まるため）。
     private func updateController() {
-        guard isAutoPiPEnabled else {
+        guard isAutoPiPEnabled, !isAudioOnly else {
             if controller?.isPictureInPictureActive == true {
                 controller?.stopPictureInPicture()
             }

@@ -9,6 +9,7 @@ import SwiftUI
 import AVFoundation
 import UIKit
 import SwiftData
+import NukeUI
 
 /// YouTube 風のカスタムプレイヤー本体。
 /// AVPlayerLayer で映像を描画し、SwiftUI でオーバーレイコントロールを重ねる。
@@ -83,7 +84,10 @@ struct CustomPlayerView: View {
             if let player {
                 PlayerLayerView(
                     player: player,
-                    onLayerReady: { pipManager.configure(with: $0) }
+                    onLayerReady: {
+                        pipManager.isAudioOnly = vm.isAudioOnly
+                        pipManager.configure(with: $0)
+                    }
                 )
 
                 // 音声のみモード: 映像トラックがない（またはフォールバックの低画質映像）ため
@@ -144,25 +148,46 @@ struct CustomPlayerView: View {
         .onChange(of: vm.loadedVideoID) { _, _ in
             rebindObservers()
         }
-        // 音声のみ切替時はアイテムが差し替わるため、アイテム単位の KVO を貼り直す
-        .onChange(of: vm.isAudioOnly) { _, _ in
+        // 音声のみ切替時は PiP 状態とアイテム単位の KVO を更新する
+        .onChange(of: vm.isAudioOnly) { _, isAudioOnly in
+            pipManager.isAudioOnly = isAudioOnly
+            rebindObservers()
+        }
+        // アイテム差し替え（フォールバック・非同期切替・画質変更）時も KVO を貼り直す
+        .onChange(of: vm.itemRevision) { _, _ in
             rebindObservers()
         }
     }
 
-    /// 音声のみモードで映像の代わりに表示するサムネイル
+    /// 音声のみモードで映像の代わりに表示するサムネイル（画像が無いときはアイコンを表示して真っ黒にしない）
     private var audioOnlyArtwork: some View {
         ZStack {
-            Color.black
-            if let urlStr = vm.videoInfo?.thumbnailURL, let url = URL(string: urlStr) {
-                AsyncImage(url: url) { image in
-                    image.resizable().aspectRatio(contentMode: .fit)
-                } placeholder: {
-                    Color.black
+            Color(white: 0.1)
+            if let urlStr = vm.videoInfo?.thumbnailURL, !urlStr.isEmpty, let url = URL(string: urlStr) {
+                LazyImage(url: url) { state in
+                    if let image = state.image {
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    } else {
+                        audioOnlyPlaceholder
+                    }
                 }
+            } else {
+                audioOnlyPlaceholder
             }
         }
+        .accessibilityIdentifier("player.audioOnlyArtwork")
         .allowsHitTesting(false)
+    }
+
+    private var audioOnlyPlaceholder: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "waveform")
+                .font(.system(size: 36, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+            Text("音声のみ")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.7))
+        }
     }
 
     // MARK: - ダブルタップスキップ
@@ -485,6 +510,7 @@ struct CustomPlayerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("player.playPauseButton")
 
             if !vm.playlistQueue.isEmpty {
                 playerIconButton(
@@ -617,6 +643,7 @@ struct CustomPlayerView: View {
             Toggle(isOn: audioOnlyBinding) {
                 Label("音声のみ", systemImage: vm.isAudioOnly ? "speaker.wave.2.fill" : "video.fill")
             }
+            .accessibilityIdentifier("player.audioOnlyToggle")
 
             // 自動 PiP（音声のみモードでは非表示）
             if !vm.isAudioOnly {
@@ -643,6 +670,7 @@ struct CustomPlayerView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("player.settingsMenu")
         // Menu を開いている間はオーバーレイを消したくない（Menu を開いた瞬間に親が消えると Menu も閉じる）
         // SwiftUI Menu は開閉フックがないので、Picker/Toggle/Button 各アクションで bumpFade を呼ぶ
     }
@@ -728,6 +756,7 @@ struct CustomPlayerView: View {
     // MARK: - ライフサイクル
 
     private func setup() {
+        pipManager.isAudioOnly = vm.isAudioOnly
         rebindObservers()
     }
 
