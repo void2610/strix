@@ -41,6 +41,7 @@ struct HomePlaylistEditView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("homePlaylistEdit.row.\(playlist.playlistId)")
                 }
             }
             .navigationTitle("表示するプレイリスト")
@@ -61,12 +62,12 @@ struct HomePlaylistEditView: View {
 
     @ViewBuilder
     private func playlistIcon(_ playlist: YTPlaylist) -> some View {
-        switch playlist.playlistId {
-        case "VLWL":
+        switch AccountClient.normalizePlaylistId(playlist.playlistId) {
+        case "WL":
             Image(systemName: "bookmark.fill")
                 .frame(width: 24)
                 .foregroundStyle(.orange)
-        case "VLLL":
+        case "LL":
             Image(systemName: "hand.thumbsup.fill")
                 .frame(width: 24)
                 .foregroundStyle(.blue)
@@ -91,16 +92,32 @@ struct HomePlaylistEditView: View {
         }
     }
 
+    /// 保存済み PinnedPlaylist の ID 群と全プレイリストから、選択済み代表 ID 集合を解決する。
+    static func resolvedSelection(
+        allPlaylists: [YTPlaylist],
+        pinnedIds: [String],
+        hasCustomized: Bool
+    ) -> Set<String> {
+        guard hasCustomized else {
+            return Set(allPlaylists.map(\.playlistId))
+        }
+        let pinnedNormalizedIds = Set(pinnedIds.map { AccountClient.normalizePlaylistId($0) })
+        return Set(
+            allPlaylists
+                .filter { pinnedNormalizedIds.contains(AccountClient.normalizePlaylistId($0.playlistId)) }
+                .map(\.playlistId)
+        )
+    }
+
     /// 現在の PinnedPlaylist から選択状態を読み込む。未カスタマイズなら全選択。
     private func loadCurrentSelection() {
-        if hasCustomized {
-            let descriptor = FetchDescriptor<PinnedPlaylist>()
-            let pinned = (try? modelContext.fetch(descriptor)) ?? []
-            selectedIds = Set(pinned.map(\.playlistId))
-        } else {
-            // 未カスタマイズ: 全プレイリストを選択状態にする
-            selectedIds = Set(allPlaylists.map(\.playlistId))
-        }
+        let descriptor = FetchDescriptor<PinnedPlaylist>()
+        let pinned = (try? modelContext.fetch(descriptor)) ?? []
+        selectedIds = Self.resolvedSelection(
+            allPlaylists: allPlaylists,
+            pinnedIds: pinned.map(\.playlistId),
+            hasCustomized: hasCustomized
+        )
     }
 
     /// 選択状態を SwiftData に保存する。

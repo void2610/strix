@@ -158,6 +158,33 @@ extension AccountClient {
         )
     }
 
+    // MARK: - プレイリスト ID 正規化・重複排除
+
+    /// 組み込みプレイリスト（後で見る・高く評価した動画）の正規化 ID。
+    static let builtInNormalizedPlaylistIds: Set<String> = ["WL", "LL"]
+
+    /// プレイリスト ID の `VL` 接頭辞を剥がして正規化する。
+    /// 例: "VLLL" → "LL", "VLWL" → "WL", "VLPLxxx" → "PLxxx", "STRIX_DOWNLOADS" → "STRIX_DOWNLOADS"
+    static func normalizePlaylistId(_ id: String) -> String {
+        if id.hasPrefix("VL"), id.count > 2 {
+            return String(id.dropFirst(2))
+        }
+        return id
+    }
+
+    /// 正規化 ID 基準でプレイリスト配列を先勝ちで重複排除する。
+    static func deduplicatePlaylists(_ playlists: [YTPlaylist]) -> [YTPlaylist] {
+        var seen = Set<String>()
+        var result: [YTPlaylist] = []
+        for playlist in playlists {
+            let normalized = normalizePlaylistId(playlist.playlistId)
+            if seen.insert(normalized).inserted {
+                result.append(playlist)
+            }
+        }
+        return result
+    }
+
     // MARK: - ライブラリ取得（FElibrary）
 
     /// Innertube /browse (WEB client) で FElibrary を取得し、プレイリスト情報をパースする。
@@ -165,7 +192,13 @@ extension AccountClient {
     ///   .richGridRenderer.contents[] → richSectionRenderer.content.richShelfRenderer
     private static func fetchLibraryViaInnertube(cookies: String) async throws -> LibraryResponse {
         let json = try await callBrowseAPI(browseId: "FElibrary", cookies: cookies)
+        return parseLibraryResponse(from: json)
+    }
+
+    /// FElibrary JSON から LibraryResponse をパースし、組み込みリストや重複を整理する。
+    static func parseLibraryResponse(from json: [String: Any]) -> LibraryResponse {
         var result = LibraryResponse()
+        var rawPlaylists: [YTPlaylist] = []
 
         // richShelfRenderer を全セクションから収集
         let shelves = extractRichShelves(from: json)
@@ -180,11 +213,35 @@ extension AccountClient {
             case "高く評価した動画":
                 result.likes = makePlaylist(from: shelf, fallbackId: browseId ?? "VLLL", fallbackTitle: "いいねした動画")
             case "再生リスト":
-                result.playlists = parsePlaylistItems(from: shelf)
+                rawPlaylists.append(contentsOf: parsePlaylistItems(from: shelf))
             default:
                 break
             }
         }
+
+        // watchLater / likes にサムネイルが無い場合、再生リスト棚の重複エントリから引き継ぐ
+        if var wl = result.watchLater, wl.thumbnails.isEmpty {
+            let wlNorm = normalizePlaylistId(wl.playlistId)
+            if let match = rawPlaylists.first(where: { normalizePlaylistId($0.playlistId) == wlNorm && !$0.thumbnails.isEmpty }) {
+                wl.thumbnails = match.thumbnails
+                result.watchLater = wl
+            }
+        }
+        if var likes = result.likes, likes.thumbnails.isEmpty {
+            let likesNorm = normalizePlaylistId(likes.playlistId)
+            if let match = rawPlaylists.first(where: { normalizePlaylistId($0.playlistId) == likesNorm && !$0.thumbnails.isEmpty }) {
+                likes.thumbnails = match.thumbnails
+                result.likes = likes
+            }
+        }
+
+        // 組み込みリスト（WL / LL）および watchLater / likes と重複する項目を除外し、先勝ちで重複排除
+        var excludedNormalizedIds = builtInNormalizedPlaylistIds
+        if let wl = result.watchLater { excludedNormalizedIds.insert(normalizePlaylistId(wl.playlistId)) }
+        if let likes = result.likes { excludedNormalizedIds.insert(normalizePlaylistId(likes.playlistId)) }
+
+        let filtered = rawPlaylists.filter { !excludedNormalizedIds.contains(normalizePlaylistId($0.playlistId)) }
+        result.playlists = deduplicatePlaylists(filtered)
 
         return result
     }

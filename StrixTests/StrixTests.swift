@@ -812,16 +812,22 @@ struct YouTubeClientTests {
         #expect(image.width == storyboard.frameWidth * storyboard.columns)
     }
 
-    /// 音声のみモードの音声 URL も末尾まで取得できること（PO Token が要るクライアントの URL は先頭約 1 分より先が 403 になる）
+    /// 音声のみモードの HLS 音声専用プレイリストも末尾セグメントまで HTTP 200 で取得できること
     @Test func sabrVideoAudioOnlyURLIsFetchableToEnd() async throws {
         let info = try await YouTubeClient.live.fetchVideo("9bZkp7q19f0")
-        let audioURL = try #require(info.audioOnlyURL)
-        let clen = try #require(URLComponents(url: audioURL, resolvingAgainstBaseURL: false)?
-            .queryItems?.first { $0.name == "clen" }?.value.flatMap { Int64($0) })
-        var request = URLRequest(url: audioURL)
-        request.setValue("bytes=\(max(0, clen - 1_048_576))-\(clen - 1)", forHTTPHeaderField: "Range")
-        let (_, response) = try await URLSession.shared.data(for: request)
-        #expect((response as? HTTPURLResponse)?.statusCode == 206)
+        let master = try #require(await HLSMasterPlaylist.fetch(from: info.streamURL))
+        let audioPlaylistURL = try #require(master.preferredAudioOnlyURL)
+        let (playlistData, _) = try await URLSession.shared.data(from: audioPlaylistURL)
+        let lastSegment = try #require(
+            String(decoding: playlistData, as: UTF8.self)
+                .split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.hasPrefix("http") }
+                .last
+                .flatMap(URL.init(string:))
+        )
+        let (_, response) = try await URLSession.shared.data(from: lastSegment)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
     }
 
     /// 実ネットワークで取得した HLS ストリームが再生準備可能（asset の長さが取得できる）なこと。
@@ -836,17 +842,41 @@ struct YouTubeClientTests {
         #expect(duration.seconds > 0)
     }
 
-    /// 音声のみモードの尺が実際の長さと一致すること（DASH 音声は補正しないと約 2 倍に解釈される）
+    /// 実動画の無音結合テスト: 音声のみ HLS AVPlayerItem が readyToPlay になり、実動画長との誤差 1 秒以内・音声トラックありになること
     @MainActor
     @Test func audioOnlyItemReportsActualDuration() async throws {
-        let info = try await YouTubeClient.live.fetchVideo("9bZkp7q19f0")
-        let audioURL = try #require(info.audioOnlyURL)
-        let expected = try #require(URLComponents(url: audioURL, resolvingAgainstBaseURL: false)?
-            .queryItems?.first { $0.name == "dur" }?.value.flatMap { Double($0) })
-        let vm = PlayerViewModel(youtubeClient: .live, contentClient: .mock())
-        let item = vm.makePlayerItem(info: info, audioOnly: true)
-        let duration = try await item.asset.load(.duration).seconds
-        #expect(abs(duration - expected) < 1, "尺 \(duration) 秒が実際の \(expected) 秒と一致しない")
+        for videoID in ["9bZkp7q19f0", "-Vv7eGoBHzE"] {
+            let info = try await YouTubeClient.live.fetchVideo(videoID)
+            let master = try #require(await HLSMasterPlaylist.fetch(from: info.streamURL))
+            let vm = PlayerViewModel(youtubeClient: .live, contentClient: .mock())
+
+            let normalItem = vm.makePlayerItem(info: info, audioOnly: false)
+            let expected = try await normalItem.asset.load(.duration).seconds
+            #expect(expected > 0)
+
+            let audioItem = vm.makePlayerItem(info: info, audioOnly: true, hlsMaster: master)
+            let player = AVPlayer(playerItem: audioItem) // 無音: play() は呼ばない
+            defer { player.replaceCurrentItem(with: nil) }
+
+            let status = await Self.waitForItemStatus(audioItem, timeout: .seconds(15))
+            #expect(status == .readyToPlay, "[\(videoID)] status=\(status.rawValue) error=\(String(describing: audioItem.error))")
+            #expect(audioItem.error == nil)
+
+            let duration = audioItem.duration.seconds
+            #expect(abs(duration - expected) < 1.0, "[\(videoID)] 尺 \(duration) 秒が実際の \(expected) 秒と一致しない")
+            let hasAudioTrack = audioItem.tracks.contains { $0.assetTrack?.mediaType == .audio }
+            #expect(hasAudioTrack, "[\(videoID)] AVPlayerItem.tracks に音声トラックが無い (tracks=\(audioItem.tracks.count))")
+            #expect(!audioItem.tracks.contains { $0.assetTrack?.mediaType == .video }, "[\(videoID)] 音声専用アイテムに映像トラックが含まれている")
+        }
+    }
+
+    @MainActor
+    private static func waitForItemStatus(_ item: AVPlayerItem, timeout: Duration) async -> AVPlayerItem.Status {
+        let deadline = ContinuousClock.now + timeout
+        while item.status == .unknown && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return item.status
     }
 
     /// ダウンロードした映像と音声を結合した mp4 が、映像と音声を持ち、動画の長さどおりの尺になること
@@ -1406,7 +1436,7 @@ struct PlayerViewModelTests {
     @Test func loadSetsVideoInfoOnSuccess() async throws {
         let dummyURL = URL(string: "https://example.com/test.m3u8")!
         let youtubeClient = YouTubeClient(fetchVideo: { _ in
-            VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            VideoInfo(streamURL: dummyURL, title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
         })
         let vm = PlayerViewModel(youtubeClient: youtubeClient, contentClient: .mock())
         let ctx = try makeInMemoryContext()
@@ -1422,7 +1452,7 @@ struct PlayerViewModelTests {
     @Test func loadCreatesPlayerThatKeepsPlayingInBackground() async throws {
         let dummyURL = URL(string: "https://example.com/test.m3u8")!
         let youtubeClient = YouTubeClient(fetchVideo: { _ in
-            VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            VideoInfo(streamURL: dummyURL, title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
         })
         let vm = PlayerViewModel(youtubeClient: youtubeClient, contentClient: .mock())
         let ctx = try makeInMemoryContext()
@@ -1449,7 +1479,7 @@ struct PlayerViewModelTests {
         let recorder = ResolveRecorder()
         let youtubeClient = YouTubeClient(
             fetchVideo: { _ in
-                VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg",
+                VideoInfo(streamURL: dummyURL, title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg",
                           channelId: nil, channelName: nil, channelAvatarURL: nil, playbackTrackingURLs: fromPlayer)
             },
             resolvePlaybackTracking: { videoID, urls in
@@ -1473,7 +1503,7 @@ struct PlayerViewModelTests {
     @Test func loadSavesVideoToHistory() async throws {
         let dummyURL = URL(string: "https://example.com/test.m3u8")!
         let youtubeClient = YouTubeClient(fetchVideo: { _ in
-            VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "履歴テスト", thumbnailURL: "https://example.com/t.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            VideoInfo(streamURL: dummyURL, title: "履歴テスト", thumbnailURL: "https://example.com/t.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
         })
         let vm = PlayerViewModel(youtubeClient: youtubeClient, contentClient: .mock())
         let ctx = try makeInMemoryContext()
@@ -1490,7 +1520,7 @@ struct PlayerViewModelTests {
     @Test func loadUpsertsHistoryInsteadOfDuplicate() async throws {
         let dummyURL = URL(string: "https://example.com/test.m3u8")!
         let youtubeClient = YouTubeClient(fetchVideo: { _ in
-            VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "更新後タイトル", thumbnailURL: "https://example.com/t2.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            VideoInfo(streamURL: dummyURL, title: "更新後タイトル", thumbnailURL: "https://example.com/t2.jpg", channelId: nil, channelName: nil, channelAvatarURL: nil)
         })
         let vm = PlayerViewModel(youtubeClient: youtubeClient, contentClient: .mock())
         let ctx = try makeInMemoryContext()
@@ -2498,7 +2528,7 @@ struct PlayerViewModelCommentTests {
         let dummyURL = URL(string: "https://example.com/v.mp4")!
         let vm = PlayerViewModel(
             youtubeClient: YouTubeClient(fetchVideo: { _ in
-                VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+                VideoInfo(streamURL: dummyURL, title: "テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
             }),
             contentClient: client
         )
@@ -2518,7 +2548,7 @@ struct PlayerViewModelCommentTests {
         let dummyURL = URL(string: "https://example.com/v.mp4")!
         let vm = PlayerViewModel(
             youtubeClient: YouTubeClient(fetchVideo: { _ in
-                VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+                VideoInfo(streamURL: dummyURL, title: "テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
             }),
             contentClient: client
         )
@@ -2539,7 +2569,7 @@ struct PlayerViewModelCommentTests {
         let dummyURL = URL(string: "https://example.com/v.mp4")!
         let vm = PlayerViewModel(
             youtubeClient: YouTubeClient(fetchVideo: { _ in
-                VideoInfo(streamURL: dummyURL, audioOnlyURL: nil, title: "テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+                VideoInfo(streamURL: dummyURL, title: "テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
             }),
             contentClient: client
         )
@@ -2577,7 +2607,7 @@ struct YouTubeClientFallbackTests {
         let url = URL(string: "https://example.com/stream.mp4")!
         let client = YouTubeClient(fetchVideo: { _ in
             VideoInfo(
-                streamURL: url, audioOnlyURL: nil,
+                streamURL: url,
                 title: "テスト動画", thumbnailURL: "https://example.com/thumb.jpg",
                 channelId: "UC123", channelName: "テストチャンネル",
                 channelAvatarURL: nil, playbackTrackingURLs: nil
@@ -2859,10 +2889,9 @@ struct AudioOnlyFormatSelectionTests {
 
 struct PlayerViewModelAudioOnlyTests {
 
-    private func makeInfo(audioURL: URL?) -> VideoInfo {
+    private func makeInfo() -> VideoInfo {
         VideoInfo(
             streamURL: URL(string: "https://example.com/video.m3u8")!,
-            audioOnlyURL: audioURL,
             title: "テスト動画",
             thumbnailURL: "",
             channelId: nil,
@@ -2871,19 +2900,30 @@ struct PlayerViewModelAudioOnlyTests {
         )
     }
 
-    /// 音声のみモードでは音声 URL のアイテムを作ること
-    @Test func audioOnlyUsesAudioURL() {
-        let vm = PlayerViewModel(youtubeClient: YouTubeClient(fetchVideo: { _ in fatalError("未使用") }), contentClient: .mock())
-        let audio = URL(string: "https://example.com/audio.m4a")!
-        let item = vm.makePlayerItem(info: makeInfo(audioURL: audio), audioOnly: true)
-        // スロットリング回避のため audio は ResourceLoader 用のカスタムスキームで包まれる
-        #expect((item.asset as? AVURLAsset)?.url.absoluteString.contains("example.com/audio.m4a") == true)
+    private func makeHLSMasterWithAudio(_ audioURL: String) -> HLSMasterPlaylist {
+        HLSMasterPlaylist(text: """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,AUTOSELECT=YES,URI="\(audioURL)"
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=640x360,AUDIO="234"
+        https://example.com/video360.m3u8
+        """)
     }
 
-    /// 音声 URL がない場合は動画にフォールバックしつつビットレート上限で通信量を抑えること
+    /// 音声のみモードでは HLS 音声専用プレイリストをカスタムスキーム無しで直接再生すること
+    @Test func audioOnlyUsesHLSAudioPlaylistDirectly() {
+        let vm = PlayerViewModel(youtubeClient: YouTubeClient(fetchVideo: { _ in fatalError("未使用") }), contentClient: .mock())
+        let audio = "https://example.com/audio234.m3u8"
+        let item = vm.makePlayerItem(info: makeInfo(), audioOnly: true, hlsMaster: makeHLSMasterWithAudio(audio))
+        let url = (item.asset as? AVURLAsset)?.url
+        #expect(url?.scheme == "https")
+        #expect(url?.absoluteString == audio)
+        #expect(item.preferredPeakBitRate == 0)
+    }
+
+    /// 音声専用プレイリストが無い場合は通常ストリームにフォールバックしつつビットレート上限で通信量を抑えること
     @Test func audioOnlyWithoutAudioURLCapsBitrate() {
         let vm = PlayerViewModel(youtubeClient: YouTubeClient(fetchVideo: { _ in fatalError("未使用") }), contentClient: .mock())
-        let item = vm.makePlayerItem(info: makeInfo(audioURL: nil), audioOnly: true)
+        let item = vm.makePlayerItem(info: makeInfo(), audioOnly: true, hlsMaster: nil)
         #expect((item.asset as? AVURLAsset)?.url.absoluteString == "https://example.com/video.m3u8")
         #expect(item.preferredPeakBitRate == 300_000)
     }
@@ -2891,8 +2931,7 @@ struct PlayerViewModelAudioOnlyTests {
     /// 通常モードでは動画ストリームをそのまま使い、ビットレート上限を掛けないこと
     @Test func normalModeUsesStreamURLWithoutCap() {
         let vm = PlayerViewModel(youtubeClient: YouTubeClient(fetchVideo: { _ in fatalError("未使用") }), contentClient: .mock())
-        let audio = URL(string: "https://example.com/audio.m4a")!
-        let item = vm.makePlayerItem(info: makeInfo(audioURL: audio), audioOnly: false)
+        let item = vm.makePlayerItem(info: makeInfo(), audioOnly: false, hlsMaster: makeHLSMasterWithAudio("https://example.com/audio234.m3u8"))
         #expect((item.asset as? AVURLAsset)?.url.absoluteString == "https://example.com/video.m3u8")
         #expect(item.preferredPeakBitRate == 0)
     }
@@ -3044,39 +3083,6 @@ struct FragmentedMP4Tests {
         try FragmentedMP4.correctDurations(inFileAt: url)
         let patched = try [UInt8](Data(contentsOf: url))
         expectOnlyFieldsZeroed(original: file, patched: patched, ranges: ranges, offset: 0)
-    }
-}
-
-// MARK: - 音声のみモード: WebPage フォールバックの音声 URL 選択テスト
-
-struct Mp4AudioStreamURLSelectionTests {
-
-    /// URL エンコードされた mime=audio%2Fmp4 を選ぶこと
-    @Test func picksEncodedMp4AudioURL() {
-        let streams = [
-            "https://example.googlevideo.com/videoplayback?itag=22&mime=video%2Fmp4",
-            "https://example.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4"
-        ]
-        let url = YouTubeClient.selectMp4AudioURL(fromStreamURLs: streams)
-        #expect(url?.absoluteString.contains("itag=140") == true)
-    }
-
-    /// エンコードされていない mime=audio/mp4 も選べること
-    @Test func picksUnencodedMp4AudioURL() {
-        let streams = [
-            "https://example.googlevideo.com/videoplayback?itag=140&mime=audio/mp4"
-        ]
-        let url = YouTubeClient.selectMp4AudioURL(fromStreamURLs: streams)
-        #expect(url != nil)
-    }
-
-    /// AVPlayer が再生できない opus (audio/webm) は選ばず nil を返すこと
-    @Test func skipsWebmAudioURL() {
-        let streams = [
-            "https://example.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm",
-            "https://example.googlevideo.com/videoplayback?itag=22&mime=video%2Fmp4"
-        ]
-        #expect(YouTubeClient.selectMp4AudioURL(fromStreamURLs: streams) == nil)
     }
 }
 
@@ -3363,7 +3369,7 @@ struct PlayerViewModelOfflineTests {
     @Test func makePlayerItemUsesFileURLDirectly() {
         let vm = PlayerViewModel(youtubeClient: YouTubeClient(fetchVideo: { _ in fatalError("未使用") }), contentClient: .mock())
         let fileURL = URL(fileURLWithPath: "/tmp/strix-offline.mp4")
-        let info = VideoInfo(streamURL: fileURL, audioOnlyURL: nil, title: "T", thumbnailURL: "",
+        let info = VideoInfo(streamURL: fileURL, title: "T", thumbnailURL: "",
                              channelId: nil, channelName: nil, channelAvatarURL: nil)
         let item = vm.makePlayerItem(info: info, audioOnly: false)
         #expect((item.asset as? AVURLAsset)?.url == fileURL)
@@ -3373,7 +3379,7 @@ struct PlayerViewModelOfflineTests {
     @Test func makePlayerItemFileURLIgnoresAudioOnly() {
         let vm = PlayerViewModel(youtubeClient: YouTubeClient(fetchVideo: { _ in fatalError("未使用") }), contentClient: .mock())
         let fileURL = URL(fileURLWithPath: "/tmp/strix-offline.mp4")
-        let info = VideoInfo(streamURL: fileURL, audioOnlyURL: nil, title: "T", thumbnailURL: "",
+        let info = VideoInfo(streamURL: fileURL, title: "T", thumbnailURL: "",
                              channelId: nil, channelName: nil, channelAvatarURL: nil)
         let item = vm.makePlayerItem(info: info, audioOnly: true)
         #expect((item.asset as? AVURLAsset)?.url == fileURL)

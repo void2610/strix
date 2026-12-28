@@ -21,6 +21,7 @@ struct QueueSheet: View {
             List {
                 ForEach(Array(coordinator.playlistQueue.enumerated()), id: \.element.videoId) { index, video in
                     QueueRow(video: video, isCurrent: index == coordinator.initialIndex)
+                        .accessibilityIdentifier("queue.row.\(video.videoId)")
                         .environment(\.layoutDirection, .leftToRight)
                         .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 8))
                         .listRowBackground(index == coordinator.initialIndex ? Color.accentColor.opacity(0.10) : Color(.systemBackground))

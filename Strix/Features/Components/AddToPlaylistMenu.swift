@@ -19,16 +19,21 @@ final class PlaylistMenuState {
 
     private init() {}
 
+    /// LibraryResponse からメニュー表示用のプレイリスト一覧を重複排除して組み立てる。
+    static func combineLibraryPlaylists(_ library: LibraryResponse) -> [YTPlaylist] {
+        var list: [YTPlaylist] = []
+        if let wl = library.watchLater { list.append(wl) }
+        if let likes = library.likes { list.append(likes) }
+        list.append(contentsOf: library.playlists)
+        return AccountClient.deduplicatePlaylists(list)
+    }
+
     /// 最後の取得から60秒以上経っていれば再取得する
     func refreshIfNeeded() async {
         if let last = lastFetched, Date().timeIntervalSince(last) < 60 { return }
         do {
             let library = try await AccountClient.live.fetchLibrary()
-            var list: [YTPlaylist] = []
-            if let wl = library.watchLater { list.append(wl) }
-            if let likes = library.likes { list.append(likes) }
-            list.append(contentsOf: library.playlists)
-            playlists = list
+            playlists = Self.combineLibraryPlaylists(library)
             lastFetched = Date()
         } catch {
             strixLog("プレイリスト一覧取得エラー: \(error)")

@@ -253,13 +253,14 @@ struct AccountView: View {
 
     // MARK: - 設定
 
-    @AppStorage("disableRecommendations") private var disableRecommendations = false
-
     private var settingsSection: some View {
         Section("設定") {
-            Toggle(isOn: $disableRecommendations) {
-                Label("おすすめを無効化", systemImage: "eye.slash")
+            NavigationLink {
+                SettingsView()
+            } label: {
+                Label("設定", systemImage: "gearshape")
             }
+            .accessibilityIdentifier("account.settingsButton")
         }
     }
 
@@ -374,6 +375,14 @@ struct AccountView: View {
                 Button { showLog = true } label: {
                     Image(systemName: "doc.text.magnifyingglass")
                 }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    SettingsView()
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityIdentifier("account.settingsButton")
             }
         }
         .sheet(isPresented: $showLogin) { LoginView {} }

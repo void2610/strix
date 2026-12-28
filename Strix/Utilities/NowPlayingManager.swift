@@ -7,31 +7,153 @@
 
 import AVFoundation
 import MediaPlayer
+import Nuke
+import UIKit
 
-/// コントロールセンター・ロック画面・ダイナミックアイランドのNow Playing情報と
-/// リモートコマンド（再生/一時停止/シーク）を管理するシングルトン。
+/// `UIApplication.beginBackgroundTask` の安全なラッパー。
+/// 期限切れハンドラと明示終了・解放のいずれが先に走っても、必ず 1 回だけ `endBackgroundTask` を呼ぶ。
+@MainActor
+final class BackgroundTaskToken {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var isEnded = false
+    private let endHandler: @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    init(
+        name: String,
+        begin: (_ name: String, _ expiration: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier = { name, expiration in
+            UIApplication.shared.beginBackgroundTask(withName: name) {
+                MainActor.assumeIsolated {
+                    expiration()
+                }
+            }
+        },
+        end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = { id in
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    ) {
+        self.endHandler = end
+        let id = begin(name) { [weak self] in
+            self?.end()
+        }
+        if isEnded {
+            if id != .invalid { end(id) }
+        } else {
+            identifier = id
+        }
+    }
+
+    func end() {
+        guard !isEnded else { return }
+        isEnded = true
+        let id = identifier
+        identifier = .invalid
+        if id != .invalid {
+            endHandler(id)
+        }
+    }
+
+    deinit {
+        let id = identifier
+        let alreadyEnded = isEnded
+        let endHandler = endHandler
+        if !alreadyEnded, id != .invalid {
+            Task { @MainActor in
+                endHandler(id)
+            }
+        }
+    }
+}
+
+/// コントロールセンター・ロック画面・ダイナミックアイランドの Now Playing 情報と
+/// リモートコマンド（再生/一時停止/シーク）を管理するマネージャ。
 @MainActor
 final class NowPlayingManager {
     static let shared = NowPlayingManager()
-    private init() {
-        setupRemoteCommands()
-        setupAudioSessionObservers()
-    }
 
     /// 現在コントロール対象の AVPlayer（strong で保持し、次の start() 呼び出しまで確実に停止できるようにする）
     private var player: AVPlayer?
     /// 再生位置の定期更新タスク
     private var positionUpdateTask: Task<Void, Never>?
+    /// サムネイル取得タスク（曲切替・stop 時にキャンセルする）
+    private var artworkTask: Task<Void, Never>?
+    /// 前の曲の表示を維持しながら次曲の画像を待つタイムアウトタスク
+    private var transitionTimeoutTask: Task<Void, Never>?
+    /// バックグラウンドでのサムネイル取得を守るタスク
+    private var artworkBackgroundTask: BackgroundTaskToken?
+    /// 曲切替ごとに増やす世代番号。古い曲の画像取得結果を捨てるために使う
+    private var generation = 0
+    /// 前の曲の表示を保ったまま次曲の画像を待っている間は true（位置更新で新旧が混ざるのを防ぐ）
+    private var isPendingTrackTransition = false
+    /// 位置更新と画像更新が共通で読み書きする単一の Now Playing 辞書
+    private(set) var currentInfo: [String: Any] = [:]
+
+    private let registerSystemObservers: Bool
+    private let nowPlayingInfoSink: @MainActor ([String: Any]?) -> Void
+    private let cachedArtworkProvider: @MainActor (URL) -> UIImage?
+    private let artworkFetcher: @MainActor (URL) async throws -> UIImage
+    private let artworkRetryDelay: Duration
+    private let artworkTransitionTimeout: Duration
+    private let positionUpdateInterval: Duration
+    private let makeBackgroundTask: @MainActor (String) -> BackgroundTaskToken
+
+    init(
+        registerSystemObservers: Bool = true,
+        nowPlayingInfoSink: @escaping @MainActor ([String: Any]?) -> Void = { MPNowPlayingInfoCenter.default().nowPlayingInfo = $0 },
+        cachedArtworkProvider: @escaping @MainActor (URL) -> UIImage? = { url in
+            ImagePipeline.shared.cache.cachedImage(for: ImageRequest(url: url))?.image
+        },
+        artworkFetcher: @escaping @MainActor (URL) async throws -> UIImage = { url in
+            try await ImagePipeline.shared.image(for: url)
+        },
+        artworkRetryDelay: Duration = .milliseconds(300),
+        artworkTransitionTimeout: Duration = .seconds(1),
+        positionUpdateInterval: Duration = .milliseconds(500),
+        makeBackgroundTask: @escaping @MainActor (String) -> BackgroundTaskToken = { name in
+            BackgroundTaskToken(name: name)
+        }
+    ) {
+        self.registerSystemObservers = registerSystemObservers
+        self.nowPlayingInfoSink = nowPlayingInfoSink
+        self.cachedArtworkProvider = cachedArtworkProvider
+        self.artworkFetcher = artworkFetcher
+        self.artworkRetryDelay = artworkRetryDelay
+        self.artworkTransitionTimeout = artworkTransitionTimeout
+        self.positionUpdateInterval = positionUpdateInterval
+        self.makeBackgroundTask = makeBackgroundTask
+
+        if registerSystemObservers {
+            setupRemoteCommands()
+            setupAudioSessionObservers()
+        }
+    }
 
     // MARK: - 外部インターフェース
 
     /// 動画の再生開始時に呼ぶ。Now Playing 情報を設定してリモートコマンドを有効化する。
-    func start(player: AVPlayer, title: String, thumbnailURL: String) {
+    func start(player: AVPlayer, title: String, artist: String? = nil, thumbnailURL: String) {
         // 前の動画が再生中の場合は停止して同時再生を防ぐ
-        self.player?.pause()
+        if self.player !== player {
+            self.player?.pause()
+        }
         self.player = player
-        activateAudioSession()
-        updateNowPlayingInfo(title: title, thumbnailURL: thumbnailURL)
+        generation += 1
+        let expectedGeneration = generation
+        artworkTask?.cancel()
+        artworkTask = nil
+        transitionTimeoutTask?.cancel()
+        transitionTimeoutTask = nil
+        artworkBackgroundTask?.end()
+        artworkBackgroundTask = nil
+
+        if registerSystemObservers {
+            activateAudioSession()
+        }
+        updateNowPlayingInfo(
+            title: title,
+            artist: artist,
+            thumbnailURL: thumbnailURL,
+            generation: expectedGeneration
+        )
         startPositionUpdates()
     }
 
@@ -39,9 +161,38 @@ final class NowPlayingManager {
     /// player 参照は nil にしない。次の start() が呼ばれるまで strong 参照を保持することで、
     /// PiP 中に onDisappear → stop() で参照が失われても start(new) で旧プレイヤーを確実に停止できる。
     func stop() {
+        generation += 1
+        isPendingTrackTransition = false
         positionUpdateTask?.cancel()
         positionUpdateTask = nil
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        transitionTimeoutTask?.cancel()
+        transitionTimeoutTask = nil
+        artworkBackgroundTask?.end()
+        artworkBackgroundTask = nil
+        currentInfo = [:]
+        nowPlayingInfoSink(nil)
+    }
+
+    /// 単一の `currentInfo` を更新して再生位置・再生速度・長さを反映する。
+    /// アートワークやタイトル、アーティスト名を消さずに更新する。
+    /// 次曲の画像を待って前の表示を保っている間は何も書き換えない。
+    func refreshPlaybackPosition() {
+        guard !isPendingTrackTransition, let player, !currentInfo.isEmpty else { return }
+        let elapsed = CMTimeGetSeconds(player.currentTime())
+        if elapsed.isFinite {
+            currentInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        }
+        currentInfo[MPNowPlayingInfoPropertyPlaybackRate] = player.rate
+        // HLS は再生開始直後に duration が不明なため、取得できたタイミングで設定する
+        // duration が未設定だとロック画面のシークバーが非アクティブになる
+        if currentInfo[MPMediaItemPropertyPlaybackDuration] == nil,
+           let duration = player.currentItem?.duration,
+           duration.isNumeric {
+            currentInfo[MPMediaItemPropertyPlaybackDuration] = CMTimeGetSeconds(duration)
+        }
+        publishNowPlayingInfo()
     }
 
     // MARK: - AVAudioSession
@@ -119,55 +270,147 @@ final class NowPlayingManager {
 
     // MARK: - Now Playing 情報
 
-    private func updateNowPlayingInfo(title: String, thumbnailURL: String) {
+    private func buildNowPlayingInfo(
+        title: String,
+        artist: String?,
+        artworkImage: UIImage?
+    ) -> [String: Any] {
+        // 前の曲のジャケットを引き継がないよう新しい辞書を作る
         var info: [String: Any] = [
             MPMediaItemPropertyTitle:             title,
             MPMediaItemPropertyMediaType:         MPMediaType.anyVideo.rawValue,
             MPNowPlayingInfoPropertyIsLiveStream: false,
             MPNowPlayingInfoPropertyPlaybackRate: player?.rate ?? 0,
         ]
-
-        // 再生時間・現在位置
+        if let artist, !artist.isEmpty {
+            info[MPMediaItemPropertyArtist] = artist
+        }
         if let duration = player?.currentItem?.duration, duration.isNumeric {
             info[MPMediaItemPropertyPlaybackDuration] = CMTimeGetSeconds(duration)
         }
         if let current = player?.currentTime() {
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = CMTimeGetSeconds(current)
-        }
-
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-
-        // サムネイルを非同期で取得して後からセットする
-        if let url = URL(string: thumbnailURL) {
-            Task {
-                guard let (data, _) = try? await URLSession.shared.data(from: url),
-                      let uiImage = UIImage(data: data) else { return }
-                let artwork = MPMediaItemArtwork(boundsSize: uiImage.size) { _ in uiImage }
-                var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                current[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = current
+            let seconds = CMTimeGetSeconds(current)
+            if seconds.isFinite {
+                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = seconds
             }
         }
+        if let artworkImage {
+            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(from: artworkImage)
+        }
+        return info
+    }
+
+    private func updateNowPlayingInfo(
+        title: String,
+        artist: String?,
+        thumbnailURL: String,
+        generation expectedGeneration: Int
+    ) {
+        let url = URL(string: thumbnailURL)
+        // キャッシュから同期で取れるなら題名と同時にジャケットを入れる
+        if let url, let cachedImage = cachedArtworkProvider(url) {
+            isPendingTrackTransition = false
+            currentInfo = buildNowPlayingInfo(title: title, artist: artist, artworkImage: cachedImage)
+            publishNowPlayingInfo()
+            return
+        }
+
+        // 最初の 1 曲目、または URL 無しのときは待たずにすぐ出す
+        let hasPreviousDisplay = !currentInfo.isEmpty
+        guard let url else {
+            isPendingTrackTransition = false
+            currentInfo = buildNowPlayingInfo(title: title, artist: artist, artworkImage: nil)
+            publishNowPlayingInfo()
+            return
+        }
+
+        if hasPreviousDisplay {
+            // 前の曲の表示があるときは、ジャケット無しの瞬間を避けるため最長 1 秒待つ。
+            // 待つ間は前の表示を保ち、位置や長さだけ新曲の値にしない。
+            isPendingTrackTransition = true
+            let timeout = artworkTransitionTimeout
+            transitionTimeoutTask = Task { [weak self] in
+                if timeout > .zero {
+                    try? await Task.sleep(for: timeout)
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.generation == expectedGeneration,
+                      self.isPendingTrackTransition else { return }
+                self.isPendingTrackTransition = false
+                self.currentInfo = self.buildNowPlayingInfo(title: title, artist: artist, artworkImage: nil)
+                self.publishNowPlayingInfo()
+            }
+        } else {
+            isPendingTrackTransition = false
+            currentInfo = buildNowPlayingInfo(title: title, artist: artist, artworkImage: nil)
+            publishNowPlayingInfo()
+        }
+
+        // 未取得のサムネイルはバックグラウンドタスクで保護しつつ非同期取得する（失敗時は 1 回だけリトライ）
+        let bgTask = makeBackgroundTask("Strix.NowPlayingArtwork")
+        artworkBackgroundTask = bgTask
+        artworkTask = Task { [weak self] in
+            defer {
+                bgTask.end()
+                if let self, self.artworkBackgroundTask === bgTask {
+                    self.artworkBackgroundTask = nil
+                }
+            }
+            var fetchedImage: UIImage?
+            for attempt in 0..<2 {
+                guard !Task.isCancelled, let self, self.generation == expectedGeneration else { return }
+                do {
+                    fetchedImage = try await self.artworkFetcher(url)
+                    break
+                } catch {
+                    guard !Task.isCancelled, self.generation == expectedGeneration else { return }
+                    if attempt == 0 {
+                        strixLog("NowPlaying アートワーク取得失敗、1 回再試行: \(error.localizedDescription)")
+                        if self.artworkRetryDelay > .zero {
+                            try? await Task.sleep(for: self.artworkRetryDelay)
+                        }
+                    } else {
+                        strixLog("NowPlaying アートワーク取得失敗: \(error.localizedDescription)")
+                    }
+                }
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.generation == expectedGeneration else { return }
+            self.transitionTimeoutTask?.cancel()
+            self.transitionTimeoutTask = nil
+
+            if self.isPendingTrackTransition {
+                // 待機中に画像が揃った（または 2 回とも失敗した）→ ここで新曲へ一気に差し替える
+                self.isPendingTrackTransition = false
+                self.currentInfo = self.buildNowPlayingInfo(title: title, artist: artist, artworkImage: fetchedImage)
+                self.publishNowPlayingInfo()
+            } else if let uiImage = fetchedImage {
+                // 先に題名を出した後で画像が届いた → アートワークを追加して反映
+                self.currentInfo[MPMediaItemPropertyArtwork] = Self.makeArtwork(from: uiImage)
+                self.publishNowPlayingInfo()
+            }
+        }
+    }
+
+    private func publishNowPlayingInfo() {
+        nowPlayingInfoSink(currentInfo)
+    }
+
+    private static func makeArtwork(from image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
     }
 
     /// 再生位置を 0.5 秒ごとに更新する
     private func startPositionUpdates() {
         positionUpdateTask?.cancel()
+        let interval = positionUpdateInterval
         positionUpdateTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
-                guard let self, let player = self.player else { break }
-                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = CMTimeGetSeconds(player.currentTime())
-                info[MPNowPlayingInfoPropertyPlaybackRate] = player.rate
-                // HLS は再生開始直後に duration が不明なため、取得できたタイミングで設定する
-                // duration が未設定だとロック画面のシークバーが非アクティブになる
-                if info[MPMediaItemPropertyPlaybackDuration] == nil,
-                   let duration = player.currentItem?.duration,
-                   duration.isNumeric {
-                    info[MPMediaItemPropertyPlaybackDuration] = CMTimeGetSeconds(duration)
-                }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self, self.player != nil else { break }
+                self.refreshPlaybackPosition()
             }
         }
     }

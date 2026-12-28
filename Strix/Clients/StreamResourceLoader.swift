@@ -36,6 +36,10 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         self.userAgent = userAgent
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     /// 実 URL からカスタムスキームの AVURLAsset を作り、自身を delegate として保持させる
     static func makeAsset(realURL: URL, userAgent: String) -> AVURLAsset {
         var comps = URLComponents(url: realURL, resolvingAgainstBaseURL: false)

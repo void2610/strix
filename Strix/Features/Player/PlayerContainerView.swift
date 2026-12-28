@@ -59,6 +59,14 @@ struct PlayerContainerView: View {
         .onChange(of: coordinator.mode) { _, newMode in
             if newMode == .hidden { dismissPlayer() }
         }
+        .onDisappear {
+            // RootTabView の `if coordinator.mode != .hidden` 解除で onChange より先に破棄された場合も確実に後始末する
+            if coordinator.mode == .hidden {
+                vm.savePlaybackPosition(modelContext: modelContext)
+                vm.cleanup()
+                NowPlayingManager.shared.stop()
+            }
+        }
         .onChange(of: vm.autoNextVideoID) { _, nextID in
             guard let nextID else { return }
             vm.autoNextVideoID = nil
@@ -96,9 +104,8 @@ struct PlayerContainerView: View {
 
     private func dismissPlayer() {
         vm.savePlaybackPosition(modelContext: modelContext)
-        vm.player?.pause()
+        vm.cleanup()
         NowPlayingManager.shared.stop()
-        LiveActivityManager.shared.stop()
         vm = PlayerViewModel()
         coordinator.dismiss()
     }

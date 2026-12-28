@@ -9,6 +9,7 @@ import SwiftUI
 import AVFoundation
 import UIKit
 import SwiftData
+import NukeUI
 
 /// YouTube 風のカスタムプレイヤー本体。
 /// AVPlayerLayer で映像を描画し、SwiftUI でオーバーレイコントロールを重ねる。
@@ -37,6 +38,7 @@ struct CustomPlayerView: View {
 
     @State private var controller = PlayerOverlayController()
     @State private var pipManager = PlayerPiPController()
+    private let settings = AppSettings.shared
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isPlaying: Bool = false
@@ -83,7 +85,10 @@ struct CustomPlayerView: View {
             if let player {
                 PlayerLayerView(
                     player: player,
-                    onLayerReady: { pipManager.configure(with: $0) }
+                    onLayerReady: {
+                        pipManager.isAudioOnly = vm.isAudioOnly
+                        pipManager.configure(with: $0)
+                    }
                 )
 
                 // 音声のみモード: 映像トラックがない（またはフォールバックの低画質映像）ため
@@ -144,25 +149,55 @@ struct CustomPlayerView: View {
         .onChange(of: vm.loadedVideoID) { _, _ in
             rebindObservers()
         }
-        // 音声のみ切替時はアイテムが差し替わるため、アイテム単位の KVO を貼り直す
-        .onChange(of: vm.isAudioOnly) { _, _ in
+        // 音声のみ切替時は PiP 状態とアイテム単位の KVO を更新する
+        .onChange(of: vm.isAudioOnly) { _, isAudioOnly in
+            pipManager.isAudioOnly = isAudioOnly
             rebindObservers()
+        }
+        // アイテム差し替え（フォールバック・非同期切替・画質変更）時も KVO を貼り直す
+        .onChange(of: vm.itemRevision) { _, _ in
+            rebindObservers()
+        }
+        // 設定画面で再生速度・自動 PiP が変更された場合も再生中に即反映する
+        .onChange(of: settings.playbackRate) { _, newRate in
+            if let player, player.rate > 0, player.rate != newRate {
+                player.rate = newRate
+            }
+        }
+        .onChange(of: settings.isAutoPiPEnabled) { _, _ in
+            pipManager.syncControllerWithSettings()
         }
     }
 
-    /// 音声のみモードで映像の代わりに表示するサムネイル
+    /// 音声のみモードで映像の代わりに表示するサムネイル（画像が無いときはアイコンを表示して真っ黒にしない）
     private var audioOnlyArtwork: some View {
         ZStack {
-            Color.black
-            if let urlStr = vm.videoInfo?.thumbnailURL, let url = URL(string: urlStr) {
-                AsyncImage(url: url) { image in
-                    image.resizable().aspectRatio(contentMode: .fit)
-                } placeholder: {
-                    Color.black
+            Color(white: 0.1)
+            if let urlStr = vm.videoInfo?.thumbnailURL, !urlStr.isEmpty, let url = URL(string: urlStr) {
+                LazyImage(url: url) { state in
+                    if let image = state.image {
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    } else {
+                        audioOnlyPlaceholder
+                    }
                 }
+            } else {
+                audioOnlyPlaceholder
             }
         }
+        .accessibilityIdentifier("player.audioOnlyArtwork")
         .allowsHitTesting(false)
+    }
+
+    private var audioOnlyPlaceholder: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "waveform")
+                .font(.system(size: 36, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+            Text("音声のみ")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.7))
+        }
     }
 
     // MARK: - ダブルタップスキップ
@@ -202,9 +237,10 @@ struct CustomPlayerView: View {
             .contentShape(Rectangle())
             // ダブルタップ優先、シングルタップはオーバーレイ表示/非表示
             .onTapGesture(count: 2) {
-                let delta = side == .left ? -10.0 : 10.0
+                let sec = settings.skipIntervalSeconds
+                let delta = side == .left ? -Double(sec) : Double(sec)
                 vm.skip(by: delta)
-                triggerRipple(side: side, amount: Int(abs(delta)))
+                triggerRipple(side: side, amount: sec)
             }
             .onTapGesture {
                 controller.tapped()
@@ -438,7 +474,7 @@ struct CustomPlayerView: View {
             vm.togglePlaybackRate()
             controller.bumpFade()
         } label: {
-            Text(vm.playbackRate == 1.0 ? "1×" : "2×")
+            Text(AppSettings.formatPlaybackRate(vm.playbackRate))
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
@@ -453,7 +489,8 @@ struct CustomPlayerView: View {
     // MARK: 中央コントロール
 
     private var centerControls: some View {
-        HStack(spacing: 36) {
+        let skipSec = settings.skipIntervalSeconds
+        return HStack(spacing: 36) {
             if !vm.playlistQueue.isEmpty {
                 // プレイリスト再生時: 前トラック
                 playerIconButton(
@@ -465,10 +502,10 @@ struct CustomPlayerView: View {
                     controller.bumpFade()
                 }
             } else {
-                // 通常再生時: 10秒戻る
-                playerIconButton(system: "gobackward.10", size: 30) {
-                    vm.skip(by: -10)
-                    triggerRipple(side: .left, amount: 10)
+                // 通常再生時: 設定秒数戻る
+                playerIconButton(system: "gobackward.\(skipSec)", size: 30) {
+                    vm.skip(by: -Double(skipSec))
+                    triggerRipple(side: .left, amount: skipSec)
                     controller.bumpFade()
                 }
             }
@@ -485,6 +522,7 @@ struct CustomPlayerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("player.playPauseButton")
 
             if !vm.playlistQueue.isEmpty {
                 playerIconButton(
@@ -495,10 +533,11 @@ struct CustomPlayerView: View {
                     vm.playNext()
                     controller.bumpFade()
                 }
+                .accessibilityIdentifier("player.nextButton")
             } else {
-                playerIconButton(system: "goforward.10", size: 30) {
-                    vm.skip(by: 10)
-                    triggerRipple(side: .right, amount: 10)
+                playerIconButton(system: "goforward.\(skipSec)", size: 30) {
+                    vm.skip(by: Double(skipSec))
+                    triggerRipple(side: .right, amount: skipSec)
                     controller.bumpFade()
                 }
             }
@@ -602,6 +641,11 @@ struct CustomPlayerView: View {
 
     private var settingsMenu: some View {
         Menu {
+            // 画質（音声のみ・保存済み・非 HLS では非表示）
+            if vm.canSelectVideoQuality {
+                qualityMenu
+            }
+
             // ループ
             Toggle(isOn: loopingBinding) {
                 Label("ループ再生", systemImage: "repeat")
@@ -616,6 +660,7 @@ struct CustomPlayerView: View {
             Toggle(isOn: audioOnlyBinding) {
                 Label("音声のみ", systemImage: vm.isAudioOnly ? "speaker.wave.2.fill" : "video.fill")
             }
+            .accessibilityIdentifier("player.audioOnlyToggle")
 
             // 自動 PiP（音声のみモードでは非表示）
             if !vm.isAudioOnly {
@@ -642,8 +687,43 @@ struct CustomPlayerView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("player.settingsMenu")
         // Menu を開いている間はオーバーレイを消したくない（Menu を開いた瞬間に親が消えると Menu も閉じる）
         // SwiftUI Menu は開閉フックがないので、Picker/Toggle/Button 各アクションで bumpFade を呼ぶ
+    }
+
+    /// 再生中の動画だけ画質を切り替えるサブメニュー（設定の既定画質は変更しない）。
+    private var qualityMenu: some View {
+        Menu {
+            Button {
+                vm.selectVideoQuality(.auto)
+                controller.bumpFade()
+            } label: {
+                if vm.appliedVideoQuality == .auto {
+                    Label("自動", systemImage: "checkmark")
+                } else {
+                    Text("自動")
+                }
+            }
+            .accessibilityIdentifier("player.quality.auto")
+
+            ForEach(vm.availableVideoQualities) { quality in
+                Button {
+                    vm.selectVideoQuality(quality)
+                    controller.bumpFade()
+                } label: {
+                    if vm.appliedVideoQuality == quality {
+                        Label(quality.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(quality.displayName)
+                    }
+                }
+                .accessibilityIdentifier("player.quality.\(quality.accessibilitySuffix)")
+            }
+        } label: {
+            Label("画質（\(vm.appliedVideoQuality.displayName)）", systemImage: "slider.horizontal.3")
+        }
+        .accessibilityIdentifier("player.qualityMenu")
     }
 
     /// 再生中の動画をオフライン保存するメニュー項目。状態に応じて出し分ける。
@@ -727,6 +807,7 @@ struct CustomPlayerView: View {
     // MARK: - ライフサイクル
 
     private func setup() {
+        pipManager.isAudioOnly = vm.isAudioOnly
         rebindObservers()
     }
 
