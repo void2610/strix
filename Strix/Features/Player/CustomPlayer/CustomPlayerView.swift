@@ -495,6 +495,7 @@ struct CustomPlayerView: View {
                     vm.playNext()
                     controller.bumpFade()
                 }
+                .accessibilityIdentifier("player.nextButton")
             } else {
                 playerIconButton(system: "goforward.10", size: 30) {
                     vm.skip(by: 10)

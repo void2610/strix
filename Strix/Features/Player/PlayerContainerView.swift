@@ -98,7 +98,6 @@ struct PlayerContainerView: View {
         vm.savePlaybackPosition(modelContext: modelContext)
         vm.player?.pause()
         NowPlayingManager.shared.stop()
-        LiveActivityManager.shared.stop()
         vm = PlayerViewModel()
         coordinator.dismiss()
     }

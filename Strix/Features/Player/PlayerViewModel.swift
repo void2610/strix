@@ -88,6 +88,8 @@ final class PlayerViewModel {
     private var timeObserver: Any?
     /// YouTube に視聴履歴を報告するトラッカー
     private let playbackTracker = PlaybackTracker()
+    /// バックグラウンドでの次曲遷移（終端検知〜次曲ロード開始）を守るタスク
+    private var nextTrackBackgroundTask: BackgroundTaskToken?
 
     init(youtubeClient: YouTubeClient = .live, contentClient: ContentClient = .live) {
         self.youtubeClient = youtubeClient
@@ -135,6 +137,13 @@ final class PlayerViewModel {
     }
 
     private func loadStream(videoID: String, modelContext: ModelContext) async {
+        // バックグラウンドでの次曲取得〜再生開始までを保護し、完了・失敗・キャンセルのいずれでも必ず終了する
+        let streamBackgroundTask = BackgroundTaskToken(name: "Strix.LoadStream")
+        defer {
+            streamBackgroundTask.end()
+            nextTrackBackgroundTask?.end()
+            nextTrackBackgroundTask = nil
+        }
         do {
             // オフライン保存済みならローカルファイルを優先する（ネットワーク不要で即再生）
             let info: VideoInfo
@@ -184,13 +193,8 @@ final class PlayerViewModel {
             NowPlayingManager.shared.start(
                 player: avPlayer,
                 title: info.title,
+                artist: info.channelName,
                 thumbnailURL: info.thumbnailURL
-            )
-            LiveActivityManager.shared.start(
-                title: info.title,
-                channelName: "",
-                thumbnailURL: info.thumbnailURL,
-                player: avPlayer
             )
             let fromPlayer = info.playbackTrackingURLs
             playbackTracker.start(player: avPlayer) { [youtubeClient] in
@@ -423,13 +427,21 @@ final class PlayerViewModel {
             let nextIndex = playlistIndex + 1
             if nextIndex < playlistQueue.count {
                 playlistIndex = nextIndex
+                beginNextTrackBackgroundTask()
                 autoNextVideoID = playlistQueue[nextIndex].videoId
             } else if autoPlayNext, !hideRelated, let next = relatedVideos.first {
+                beginNextTrackBackgroundTask()
                 autoNextVideoID = next.videoId
             }
         } else if autoPlayNext, !hideRelated, let next = relatedVideos.first {
+            beginNextTrackBackgroundTask()
             autoNextVideoID = next.videoId
         }
+    }
+
+    private func beginNextTrackBackgroundTask() {
+        nextTrackBackgroundTask?.end()
+        nextTrackBackgroundTask = BackgroundTaskToken(name: "Strix.NextTrackHandoff")
     }
 
     /// プレイリスト内の前のトラックへ戻る

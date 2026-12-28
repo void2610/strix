@@ -8,6 +8,9 @@
 import SwiftUI
 import SwiftData
 import AVFoundation
+#if !targetEnvironment(macCatalyst)
+import ActivityKit
+#endif
 
 @main
 struct StrixApp: App {
@@ -17,6 +20,14 @@ struct StrixApp: App {
         try? AVAudioSession.sharedInstance().setActive(true)
         // Keychain に保存済みのログインクッキーを復元する
         AuthState.shared.loadFromKeychain()
+        // 以前のバージョンが残したカスタム Live Activity があれば終了し、標準 Now Playing に一本化する
+        #if !targetEnvironment(macCatalyst)
+        Task {
+            for activity in Activity<StrixActivityAttributes>.activities {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+        #endif
     }
 
     var sharedModelContainer: ModelContainer = {
