@@ -641,6 +641,11 @@ struct CustomPlayerView: View {
 
     private var settingsMenu: some View {
         Menu {
+            // 画質（音声のみ・保存済み・非 HLS では非表示）
+            if vm.canSelectVideoQuality {
+                qualityMenu
+            }
+
             // ループ
             Toggle(isOn: loopingBinding) {
                 Label("ループ再生", systemImage: "repeat")
@@ -685,6 +690,40 @@ struct CustomPlayerView: View {
         .accessibilityIdentifier("player.settingsMenu")
         // Menu を開いている間はオーバーレイを消したくない（Menu を開いた瞬間に親が消えると Menu も閉じる）
         // SwiftUI Menu は開閉フックがないので、Picker/Toggle/Button 各アクションで bumpFade を呼ぶ
+    }
+
+    /// 再生中の動画だけ画質を切り替えるサブメニュー（設定の既定画質は変更しない）。
+    private var qualityMenu: some View {
+        Menu {
+            Button {
+                vm.selectVideoQuality(.auto)
+                controller.bumpFade()
+            } label: {
+                if vm.appliedVideoQuality == .auto {
+                    Label("自動", systemImage: "checkmark")
+                } else {
+                    Text("自動")
+                }
+            }
+            .accessibilityIdentifier("player.quality.auto")
+
+            ForEach(vm.availableVideoQualities) { quality in
+                Button {
+                    vm.selectVideoQuality(quality)
+                    controller.bumpFade()
+                } label: {
+                    if vm.appliedVideoQuality == quality {
+                        Label(quality.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(quality.displayName)
+                    }
+                }
+                .accessibilityIdentifier("player.quality.\(quality.accessibilitySuffix)")
+            }
+        } label: {
+            Label("画質（\(vm.appliedVideoQuality.displayName)）", systemImage: "slider.horizontal.3")
+        }
+        .accessibilityIdentifier("player.qualityMenu")
     }
 
     /// 再生中の動画をオフライン保存するメニュー項目。状態に応じて出し分ける。

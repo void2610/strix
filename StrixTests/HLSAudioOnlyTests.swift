@@ -97,19 +97,19 @@ struct HLSAudioOnlyTests {
 
         // 1 回目の失敗: 通常 HLS（低ビットレート上限）へフォールバックし、streamError はまだ nil
         let audioGen = vm.itemGeneration
-        vm.handleItemFailure(URLError(.cannotLoadFromNetwork), generation: audioGen, isAudioOnlyPlaylist: true)
+        vm.handleItemFailure(URLError(.cannotLoadFromNetwork), generation: audioGen, itemKind: .audioOnlyPlaylist)
 
         #expect(vm.streamError == nil)
         #expect((vm.player?.currentItem?.asset as? AVURLAsset)?.url == masterURL)
         #expect(vm.player?.currentItem?.preferredPeakBitRate == 300_000)
 
         // 古い世代の遅延失敗は無視されること
-        vm.handleItemFailure(URLError(.timedOut), generation: audioGen, isAudioOnlyPlaylist: true)
+        vm.handleItemFailure(URLError(.timedOut), generation: audioGen, itemKind: .audioOnlyPlaylist)
         #expect(vm.streamError == nil)
 
         // フォールバック先も失敗したら streamError が設定される
         let fallbackGen = vm.itemGeneration
-        vm.handleItemFailure(URLError(.badServerResponse), generation: fallbackGen, isAudioOnlyPlaylist: false)
+        vm.handleItemFailure(URLError(.badServerResponse), generation: fallbackGen, itemKind: .standard)
         #expect(vm.streamError != nil)
     }
 

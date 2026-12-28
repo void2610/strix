@@ -5,7 +5,9 @@
 //  HLS マスタープレイリスト（M3U8）の解析・音声専用プレイリスト抽出・画質別バリアント選択を担う共通型。
 //
 
+import AVFoundation
 import Foundation
+import ObjectiveC
 
 /// 動画画質の設定値（`auto` は AVPlayer 標準の ABR）。
 enum VideoQuality: Int, CaseIterable, Identifiable, Comparable, Sendable {
@@ -385,5 +387,61 @@ struct HLSMasterPlaylist: Sendable {
             variant.frameRate,
             variant.bandwidth
         )
+    }
+}
+
+// MARK: - フィルタ済みマスター M3U8 用 ResourceLoader (#51)
+
+private var hlsFilteredLoaderAssociationKey = 0
+
+/// 選択した 1 本のバリアントだけを残したマスター M3U8 を `strixhls://` で AVPlayer へ供給する軽量ローダー。
+/// メディアプレイリストとセグメントは元の絶対 HTTPS URL として返すため、実データの通信は AVFoundation 標準経路を通る。
+final class HLSFilteredMasterLoader: NSObject, AVAssetResourceLoaderDelegate {
+    static let scheme = "strixhls"
+
+    private let playlistData: Data
+
+    private init(filteredMasterM3U8: String) {
+        self.playlistData = Data(filteredMasterM3U8.utf8)
+    }
+
+    static func makeAsset(filteredMasterM3U8: String, quality: VideoQuality) -> AVURLAsset {
+        let url = URL(string: "\(scheme)://master.m3u8?q=\(quality.rawValue)")!
+        let asset = AVURLAsset(url: url)
+        let loader = HLSFilteredMasterLoader(filteredMasterM3U8: filteredMasterM3U8)
+        asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "strix.hls.filtered"))
+        objc_setAssociatedObject(asset, &hlsFilteredLoaderAssociationKey, loader, .OBJC_ASSOCIATION_RETAIN)
+        return asset
+    }
+
+    static func makePlayerItem(master: HLSMasterPlaylist, variant: HLSMasterPlaylist.VideoVariant) -> AVPlayerItem {
+        let m3u8 = master.filteredMasterPlaylist(for: variant)
+        let asset = makeAsset(filteredMasterM3U8: m3u8, quality: variant.quality ?? .auto)
+        return AVPlayerItem(asset: asset)
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        guard loadingRequest.request.url?.scheme == Self.scheme else {
+            return false
+        }
+        if let info = loadingRequest.contentInformationRequest {
+            info.contentType = "application/vnd.apple.mpegurl"
+            info.isByteRangeAccessSupported = true
+            info.contentLength = Int64(playlistData.count)
+        }
+        if let dataRequest = loadingRequest.dataRequest {
+            let start = max(0, Int(dataRequest.requestedOffset))
+            if start < playlistData.count {
+                let end = dataRequest.requestsAllDataToEndOfResource
+                    ? playlistData.count
+                    : min(playlistData.count, start + dataRequest.requestedLength)
+                dataRequest.respond(with: playlistData[start..<end])
+            }
+        }
+        loadingRequest.finishLoading()
+        return true
     }
 }

@@ -24,6 +24,7 @@ final class AppSettings {
         static let recordWatchHistory = "recordWatchHistory"
         static let disableRecommendations = "disableRecommendations"
         static let isAudioOnly = "isAudioOnly"
+        static let defaultVideoQuality = "defaultVideoQuality"
     }
 
     static let playbackRateOptions: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -97,6 +98,14 @@ final class AppSettings {
         }
     }
 
+    /// 既定の動画画質（既定 .auto）
+    var defaultVideoQuality: VideoQuality {
+        didSet {
+            guard !isSyncingFromDefaults, defaultVideoQuality != oldValue else { return }
+            defaults.set(defaultVideoQuality.rawValue, forKey: Keys.defaultVideoQuality)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let storedRate = defaults.float(forKey: Keys.playbackRate)
@@ -109,6 +118,8 @@ final class AppSettings {
         self.recordWatchHistory = defaults.object(forKey: Keys.recordWatchHistory) as? Bool ?? true
         self.disableRecommendations = defaults.bool(forKey: Keys.disableRecommendations)
         self.isAudioOnly = defaults.bool(forKey: Keys.isAudioOnly)
+        let storedQuality = defaults.integer(forKey: Keys.defaultVideoQuality)
+        self.defaultVideoQuality = VideoQuality(rawValue: storedQuality) ?? .auto
 
         // @AppStorage や外部からの UserDefaults 変更にも追従する
         defaultsObserver = NotificationCenter.default.addObserver(
@@ -160,6 +171,10 @@ final class AppSettings {
 
         let newAudioOnly = defaults.bool(forKey: Keys.isAudioOnly)
         if isAudioOnly != newAudioOnly { isAudioOnly = newAudioOnly }
+
+        let storedQuality = defaults.integer(forKey: Keys.defaultVideoQuality)
+        let newQuality = VideoQuality(rawValue: storedQuality) ?? .auto
+        if defaultVideoQuality != newQuality { defaultVideoQuality = newQuality }
     }
 
     /// 再生速度をコンパクトに表示する（1.0 → "1×", 2.0 → "2×", 1.5 → "1.5×", 0.75 → "0.75×"）

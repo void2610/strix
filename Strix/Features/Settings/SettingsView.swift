@@ -19,6 +19,13 @@ struct SettingsView: View {
 
         List {
             Section("再生") {
+                Picker("既定の画質", selection: $settings.defaultVideoQuality) {
+                    ForEach([VideoQuality.auto] + VideoQuality.fixedQualities) { quality in
+                        Text(quality.displayName).tag(quality)
+                    }
+                }
+                .accessibilityIdentifier("settings.defaultVideoQuality")
+
                 Picker("既定の再生速度", selection: $settings.playbackRate) {
                     ForEach(AppSettings.playbackRateOptions, id: \.self) { rate in
                         Text(Self.pickerRateLabel(rate)).tag(rate)
