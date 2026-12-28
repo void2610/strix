@@ -19,21 +19,23 @@ final class PlayerViewModel {
     var streamError: Error?
     /// YouTube のボット検出エラーかどうか
     var isBotDetected = false
-    /// 現在の再生速度（1.0 または 2.0）。UserDefaults に永続化してアプリ全体で維持する。
-    var playbackRate: Float = {
-        let v = UserDefaults.standard.float(forKey: "playbackRate")
-        return v.isZero ? 1.0 : v
-    }() {
-        didSet { UserDefaults.standard.set(playbackRate, forKey: "playbackRate") }
+    /// 現在の再生速度。AppSettings（UserDefaults）と共有し、設定画面とプレイヤー間で同期する。
+    var playbackRate: Float {
+        get { settings.playbackRate }
+        set { settings.playbackRate = newValue }
     }
-    /// 音声のみモード（UserDefaults に永続化）
-    var isAudioOnly: Bool = UserDefaults.standard.bool(forKey: "isAudioOnly") {
-        didSet { UserDefaults.standard.set(isAudioOnly, forKey: "isAudioOnly") }
+    /// 音声のみモード（AppSettings / UserDefaults に永続化）
+    var isAudioOnly: Bool {
+        get { settings.isAudioOnly }
+        set { settings.isAudioOnly = newValue }
     }
     /// ループ再生が有効かどうか
     var isLooping = false
-    /// 次動画を自動再生するかどうか
-    var autoPlayNext = true
+    /// 次動画を自動再生するかどうか（AppSettings / UserDefaults に永続化し、再生中も設定画面と同期する）
+    var autoPlayNext: Bool {
+        get { settings.autoPlayNext }
+        set { settings.autoPlayNext = newValue }
+    }
     /// auto-next 時に View がセットした次動画 ID（View の onChange で消費される）
     var autoNextVideoID: String?
     /// /next API から取得したチャンネルオーナーのアバター URL
@@ -84,6 +86,7 @@ final class PlayerViewModel {
 
     private let youtubeClient: YouTubeClient
     private let contentClient: ContentClient
+    private let settings: AppSettings
     private let hlsMasterFetcher: (URL) async -> HLSMasterPlaylist?
     /// rate 変更監視トークン（再生再開時に playbackRate を復元するため）
     private var rateObserver: Any?
@@ -111,13 +114,16 @@ final class PlayerViewModel {
     init(
         youtubeClient: YouTubeClient = .live,
         contentClient: ContentClient = .live,
+        settings: AppSettings = .shared,
         hlsMasterFetcher: @escaping (URL) async -> HLSMasterPlaylist? = { url in
             await HLSMasterPlaylist.fetch(from: url)
         }
     ) {
         self.youtubeClient = youtubeClient
         self.contentClient = contentClient
+        self.settings = settings
         self.hlsMasterFetcher = hlsMasterFetcher
+        settings.syncFromDefaults()
     }
 
     deinit {
@@ -294,9 +300,11 @@ final class PlayerViewModel {
                 artist: info.channelName,
                 thumbnailURL: info.thumbnailURL
             )
-            let fromPlayer = info.playbackTrackingURLs
-            playbackTracker.start(player: avPlayer) { [youtubeClient] in
-                await youtubeClient.resolvePlaybackTracking(videoID, fromPlayer)
+            if settings.recordWatchHistory {
+                let fromPlayer = info.playbackTrackingURLs
+                playbackTracker.start(player: avPlayer) { [youtubeClient] in
+                    await youtubeClient.resolvePlaybackTracking(videoID, fromPlayer)
+                }
             }
             saveToHistory(videoID: videoID, info: info, modelContext: modelContext)
         } catch {
@@ -644,7 +652,7 @@ final class PlayerViewModel {
     /// 再生終了時の処理（通知 + 定期監視の両方から呼ばれるため二重発火を防止）
     private func handlePlaybackEnded() {
         guard autoNextVideoID == nil else { return }
-        let hideRelated = UserDefaults.standard.bool(forKey: "disableRecommendations")
+        let hideRelated = settings.disableRecommendations
         if isLooping {
             player?.seek(to: .zero)
             player?.play()
@@ -703,9 +711,10 @@ final class PlayerViewModel {
         record.videoDuration = duration
     }
 
-    /// 保存済みの再生位置があればシークして復帰する
-    func resumeIfNeeded(modelContext: ModelContext) {
-        guard let videoID = loadedVideoID else { return }
+    /// 保存済みの再生位置があればシークして復帰する。シークした場合は移動先秒数を返す。
+    @discardableResult
+    func resumeIfNeeded(modelContext: ModelContext) -> Double? {
+        guard settings.resumePlayback, let videoID = loadedVideoID else { return nil }
         let targetID = videoID
         var descriptor = FetchDescriptor<WatchedVideo>(
             predicate: #Predicate { $0.videoID == targetID }
@@ -713,14 +722,15 @@ final class PlayerViewModel {
         descriptor.fetchLimit = 1
         guard let record = try? modelContext.fetch(descriptor).first,
               record.playbackPosition > 5,
-              record.videoDuration > 0 else { return }
+              record.videoDuration > 0 else { return nil }
 
         let ratio = record.playbackPosition / record.videoDuration
         let remaining = record.videoDuration - record.playbackPosition
-        if ratio >= 0.95 || remaining < 10 { return }
+        if ratio >= 0.95 || remaining < 10 { return nil }
 
         let target = CMTime(seconds: record.playbackPosition, preferredTimescale: 600)
         player?.seek(to: target)
+        return record.playbackPosition
     }
 
     /// オフライン保存済み動画があればローカルファイル URL の VideoInfo を返す。

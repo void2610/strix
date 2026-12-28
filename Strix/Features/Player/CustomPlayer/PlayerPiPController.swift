@@ -47,11 +47,12 @@ struct PiPReturnStopPolicy {
 @MainActor
 @Observable
 final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate {
-    /// 他のアプリやホーム画面へ移ったときに自動で PiP を開始するか（UserDefaults に永続化）。
+    /// 他のアプリやホーム画面へ移ったときに自動で PiP を開始するか（AppSettings / UserDefaults と共有）。
     /// 未保存の初期値はオンで、従来の自動 PiP と同じ動きにする。
-    var isAutoPiPEnabled: Bool = UserDefaults.standard.object(forKey: "isAutoPiPEnabled") as? Bool ?? true {
-        didSet {
-            UserDefaults.standard.set(isAutoPiPEnabled, forKey: "isAutoPiPEnabled")
+    var isAutoPiPEnabled: Bool {
+        get { settings.isAutoPiPEnabled }
+        set {
+            settings.isAutoPiPEnabled = newValue
             // 再生中の切り替えもその場で効かせる
             updateController()
         }
@@ -65,12 +66,15 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
         }
     }
 
+    @ObservationIgnored private let settings: AppSettings
     @ObservationIgnored private weak var playerLayer: AVPlayerLayer?
     @ObservationIgnored private var controller: AVPictureInPictureController?
     @ObservationIgnored private var returnStopPolicy = PiPReturnStopPolicy()
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
-    override init() {
+    init(settings: AppSettings = .shared) {
+        self.settings = settings
+        settings.syncFromDefaults()
         super.init()
         let center = NotificationCenter.default
         notificationTokens = [
@@ -88,6 +92,14 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
                     if self.returnStopPolicy.appDidBecomeActive() {
                         self.controller?.stopPictureInPicture()
                     }
+                }
+            },
+            // 再生中に設定画面で isAutoPiPEnabled が変更された場合も即座に PiP コントローラへ反映する
+            center.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.settings.syncFromDefaults()
+                    self.updateController()
                 }
             },
         ]
@@ -110,6 +122,10 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
     /// 設定に応じて PiP コントローラの有無を合わせる。
     /// オフではコントローラを持たない（canStartPictureInPictureAutomaticallyFromInline を
     /// false にしても audiovisualBackgroundPlaybackPolicy により PiP が始まるため）。
+    func syncControllerWithSettings() {
+        updateController()
+    }
+
     private func updateController() {
         guard isAutoPiPEnabled, !isAudioOnly else {
             if controller?.isPictureInPictureActive == true {

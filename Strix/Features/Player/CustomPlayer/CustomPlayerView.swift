@@ -38,6 +38,7 @@ struct CustomPlayerView: View {
 
     @State private var controller = PlayerOverlayController()
     @State private var pipManager = PlayerPiPController()
+    private let settings = AppSettings.shared
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isPlaying: Bool = false
@@ -157,6 +158,15 @@ struct CustomPlayerView: View {
         .onChange(of: vm.itemRevision) { _, _ in
             rebindObservers()
         }
+        // 設定画面で再生速度・自動 PiP が変更された場合も再生中に即反映する
+        .onChange(of: settings.playbackRate) { _, newRate in
+            if let player, player.rate > 0, player.rate != newRate {
+                player.rate = newRate
+            }
+        }
+        .onChange(of: settings.isAutoPiPEnabled) { _, _ in
+            pipManager.syncControllerWithSettings()
+        }
     }
 
     /// 音声のみモードで映像の代わりに表示するサムネイル（画像が無いときはアイコンを表示して真っ黒にしない）
@@ -227,9 +237,10 @@ struct CustomPlayerView: View {
             .contentShape(Rectangle())
             // ダブルタップ優先、シングルタップはオーバーレイ表示/非表示
             .onTapGesture(count: 2) {
-                let delta = side == .left ? -10.0 : 10.0
+                let sec = settings.skipIntervalSeconds
+                let delta = side == .left ? -Double(sec) : Double(sec)
                 vm.skip(by: delta)
-                triggerRipple(side: side, amount: Int(abs(delta)))
+                triggerRipple(side: side, amount: sec)
             }
             .onTapGesture {
                 controller.tapped()
@@ -463,7 +474,7 @@ struct CustomPlayerView: View {
             vm.togglePlaybackRate()
             controller.bumpFade()
         } label: {
-            Text(vm.playbackRate == 1.0 ? "1×" : "2×")
+            Text(AppSettings.formatPlaybackRate(vm.playbackRate))
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
@@ -478,7 +489,8 @@ struct CustomPlayerView: View {
     // MARK: 中央コントロール
 
     private var centerControls: some View {
-        HStack(spacing: 36) {
+        let skipSec = settings.skipIntervalSeconds
+        return HStack(spacing: 36) {
             if !vm.playlistQueue.isEmpty {
                 // プレイリスト再生時: 前トラック
                 playerIconButton(
@@ -490,10 +502,10 @@ struct CustomPlayerView: View {
                     controller.bumpFade()
                 }
             } else {
-                // 通常再生時: 10秒戻る
-                playerIconButton(system: "gobackward.10", size: 30) {
-                    vm.skip(by: -10)
-                    triggerRipple(side: .left, amount: 10)
+                // 通常再生時: 設定秒数戻る
+                playerIconButton(system: "gobackward.\(skipSec)", size: 30) {
+                    vm.skip(by: -Double(skipSec))
+                    triggerRipple(side: .left, amount: skipSec)
                     controller.bumpFade()
                 }
             }
@@ -523,9 +535,9 @@ struct CustomPlayerView: View {
                 }
                 .accessibilityIdentifier("player.nextButton")
             } else {
-                playerIconButton(system: "goforward.10", size: 30) {
-                    vm.skip(by: 10)
-                    triggerRipple(side: .right, amount: 10)
+                playerIconButton(system: "goforward.\(skipSec)", size: 30) {
+                    vm.skip(by: Double(skipSec))
+                    triggerRipple(side: .right, amount: skipSec)
                     controller.bumpFade()
                 }
             }
