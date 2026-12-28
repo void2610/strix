@@ -314,9 +314,9 @@ struct PlayerViewModelVideoQualityTests {
         #expect(vm.pendingSeekTime?.seconds == 72.0)
     }
 
-    // MARK: R5: 自動画質の裏先読みは 15 秒タイムアウト & 失敗時 1 回再試行
+    // MARK: R5: 自動画質でも元の音声を選ぶためマスターを 4 秒で同期取得し、失敗時は 15 秒で 1 回再取得
 
-    @Test func autoQualityPrefetchUses15SecondTimeoutAndRetriesOnce() async throws {
+    @Test func autoQualityFetchesMasterBlockingAndRetriesOnceOnFailure() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
@@ -347,7 +347,7 @@ struct PlayerViewModelVideoQualityTests {
         try? await Task.sleep(for: .milliseconds(50))
 
         #expect(attempts == 2)
-        #expect(recordedTimeouts == [15.0, 15.0])
+        #expect(recordedTimeouts == [4.0, 15.0])
         #expect(vm.hlsMasterPlaylist != nil)
         #expect(vm.canSelectVideoQuality)
 

@@ -68,12 +68,15 @@ final class PlayerViewModel {
     /// 現在の再生アイテム種別（失敗時フォールバック分岐に使用）
     enum PlaybackItemKind: Equatable {
         case standard
+        case originalAudioMaster
         case audioOnlyPlaylist
         case fixedQuality(VideoQuality)
     }
 
     /// 現在の動画の HLS マスタープレイリスト解析結果（音声専用 URL・画質一覧の共通キャッシュ）
     private(set) var hlsMasterPlaylist: HLSMasterPlaylist?
+    /// 現在のアイテム種別（マスター再取得後に差し替えてよいかの判定に使う）
+    private(set) var currentItemKind: PlaybackItemKind = .standard
     /// 現在再生中の動画で指定している画質（再生中のメニュー変更はこの動画のみに効き、既定画質設定は書き換えない）
     private(set) var selectedVideoQuality: VideoQuality = .auto
     /// フォールバック解決後に実際に適用されている画質（自動時は `.auto`）
@@ -111,7 +114,7 @@ final class PlayerViewModel {
 
     /// 再生開始を待たせる同期取得のタイムアウト（秒）
     static let blockingMasterFetchTimeout: TimeInterval = 4.0
-    /// 自動画質時の裏先読みタイムアウト（秒）
+    /// マスター同期取得に失敗したときの裏再取得タイムアウト（秒）
     static let prefetchMasterFetchTimeout: TimeInterval = 15.0
 
     private let youtubeClient: YouTubeClient
@@ -141,9 +144,11 @@ final class PlayerViewModel {
     private var shouldPlayAfterSwitch = false
     /// 音声専用プレイリストから通常 HLS へ 1 回フォールバック済みか
     private var hasFallenBackFromAudioOnly = false
+    /// 元の音声に絞ったマスター（strixhls://）から通常 HLS へ 1 回フォールバック済みか
+    private var hasFallenBackFromOriginalAudio = false
     /// 固定画質アイテムから自動画質へフォールバック済みか
     private var hasFallenBackFromFixedQuality = false
-    /// 通常再生開始時のマスタープリフェッチタスク
+    /// マスター同期取得に失敗したときの再取得タスク
     private var hlsMasterFetchTask: Task<Void, Never>?
     /// 再生中トグル時のマスター取得タスク
     private var audioSwitchTask: Task<Void, Never>?
@@ -231,6 +236,7 @@ final class PlayerViewModel {
         selectedVideoQuality = settings.defaultVideoQuality
         appliedVideoQuality = .auto
         hasFallenBackFromAudioOnly = false
+        hasFallenBackFromOriginalAudio = false
         hasFallenBackFromFixedQuality = false
         if let obs = rateObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = endObserver  { NotificationCenter.default.removeObserver(obs) }
@@ -287,36 +293,40 @@ final class PlayerViewModel {
             guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
             videoInfo = info
 
-            // 音声のみモードまたは固定画質指定時は短いタイムアウトで HLS マスターを取得する。
-            // 通常モードかつ自動画質時は再生開始を待たせずに裏でプリフェッチしておく（15 秒・失敗時 1 回再試行）。
+            // 元の音声を選ぶにはマスターの音声一覧が要るため、画質・モードによらず
+            // 短いタイムアウトで同期取得する。失敗時は通常 HLS で再生を始め、裏で再取得して差し替える。
             if Self.isHLSURL(info.streamURL) {
-                if isAudioOnly || selectedVideoQuality != .auto {
-                    hlsMasterPlaylist = await hlsMasterFetcher(info.streamURL, Self.blockingMasterFetchTimeout)
-                    guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
-                } else {
+                hlsMasterPlaylist = await hlsMasterFetcher(info.streamURL, Self.blockingMasterFetchTimeout)
+                guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
+                if hlsMasterPlaylist == nil {
                     let streamURL = info.streamURL
                     let fetcher = hlsMasterFetcher
                     let retryDelay = prefetchRetryDelay
                     hlsMasterFetchTask = Task { [weak self] in
-                        var master: HLSMasterPlaylist?
-                        for attempt in 0..<2 {
-                            guard !Task.isCancelled else { return }
-                            if let fetched = await fetcher(streamURL, Self.prefetchMasterFetchTimeout) {
-                                master = fetched
-                                break
-                            }
-                            if attempt == 0 {
-                                guard !Task.isCancelled else { return }
-                                if retryDelay > .zero {
-                                    try? await Task.sleep(for: retryDelay)
-                                }
-                            }
+                        if retryDelay > .zero {
+                            try? await Task.sleep(for: retryDelay)
                         }
                         guard !Task.isCancelled,
+                              let master = await fetcher(streamURL, Self.prefetchMasterFetchTimeout),
+                              !Task.isCancelled,
                               let self,
                               self.loadGeneration == expectedLoadGen,
                               self.loadedVideoID == videoID else { return }
                         self.hlsMasterPlaylist = master
+                        // 吹き替えのある動画で通常 HLS のまま再生していたら、元の音声のアイテムへ差し替える
+                        // （既にフォールバック済みの場合は同じ差し替えを繰り返さない）
+                        let shouldUpgradeToAudioOnly = self.isAudioOnly
+                            && !self.hasFallenBackFromAudioOnly
+                            && (master.preferredAudioOnlyURL != nil
+                                || (master.hasMarkedAudioTracks && !self.hasFallenBackFromOriginalAudio))
+                        let shouldUpgradeToOriginalAudio = !self.isAudioOnly
+                            && master.hasMarkedAudioTracks
+                            && !self.hasFallenBackFromOriginalAudio
+                        if (shouldUpgradeToAudioOnly || shouldUpgradeToOriginalAudio),
+                           self.currentItemKind == .standard,
+                           let currentInfo = self.videoInfo {
+                            self.replaceCurrentItemPreservingState(info: currentInfo)
+                        }
                     }
                 }
             }
@@ -330,6 +340,7 @@ final class PlayerViewModel {
                 hlsMaster: hlsMasterPlaylist
             )
             appliedVideoQuality = appliedQuality
+            currentItemKind = itemKind
             let avPlayer = AVPlayer(playerItem: item)
             // 既定では映像を表示中の layer があると背景・ロックへの移行で止まるため、PiP が始まらない場合も音声だけで再生を続けさせる
             avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
@@ -596,7 +607,25 @@ final class PlayerViewModel {
               player != nil else { return }
         selectedVideoQuality = quality
         hasFallenBackFromFixedQuality = false
-        replaceCurrentItemPreservingState(info: info)
+        if hlsMasterPlaylist == nil {
+            let expectedVideoID = loadedVideoID
+            let expectedLoadGen = loadGeneration
+            let streamURL = info.streamURL
+            let fetcher = hlsMasterFetcher
+            audioSwitchTask?.cancel()
+            audioSwitchTask = Task { [weak self] in
+                let master = await fetcher(streamURL, Self.blockingMasterFetchTimeout)
+                guard !Task.isCancelled,
+                      let self,
+                      self.loadGeneration == expectedLoadGen,
+                      self.loadedVideoID == expectedVideoID,
+                      !self.isAudioOnly else { return }
+                self.hlsMasterPlaylist = master
+                self.replaceCurrentItemPreservingState(info: info)
+            }
+        } else {
+            replaceCurrentItemPreservingState(info: info)
+        }
     }
 
     /// URL が HLS マニフェストかどうかを判定する。
@@ -635,7 +664,8 @@ final class PlayerViewModel {
             if let audioPlaylistURL = hlsMaster?.preferredAudioOnlyURL {
                 return (AVPlayerItem(url: audioPlaylistURL), .audioOnlyPlaylist, .auto)
             }
-            return (makeFallbackAudioOnlyItem(info: info), .standard, .auto)
+            let (fallbackItem, fallbackKind) = makeFallbackAudioOnlyItemWithMeta(info: info, hlsMaster: hlsMaster)
+            return (fallbackItem, fallbackKind, .auto)
         }
         // HLS（マニフェスト）: 自動はそのまま AVPlayerItem(url:)、特定画質は 1 バリアント固定マスターを使う
         if Self.isHLSURL(info.streamURL) {
@@ -645,6 +675,12 @@ final class PlayerViewModel {
                let variant = master.representativeVariantsByQuality[resolved] {
                 let item = HLSFilteredMasterLoader.makePlayerItem(master: master, variant: variant)
                 return (item, .fixedQuality(resolved), resolved)
+            }
+            // 自動画質でも、吹き替えのある動画は元の音声だけに絞ったマスターで ABR 再生する
+            if !hasFallenBackFromOriginalAudio,
+               let master = hlsMaster,
+               let item = HLSFilteredMasterLoader.makeOriginalAudioPlayerItem(master: master) {
+                return (item, .originalAudioMaster, .auto)
             }
             return (AVPlayerItem(url: info.streamURL), .standard, .auto)
         }
@@ -656,24 +692,35 @@ final class PlayerViewModel {
     }
 
     /// 音声専用プレイリストが使えない／失敗したときのフォールバック用 AVPlayerItem（通常ストリーム + ビットレート上限）
-    private func makeFallbackAudioOnlyItem(info: VideoInfo) -> AVPlayerItem {
+    private func makeFallbackAudioOnlyItemWithMeta(
+        info: VideoInfo,
+        hlsMaster: HLSMasterPlaylist? = nil
+    ) -> (item: AVPlayerItem, itemKind: PlaybackItemKind) {
         if Self.isHLSURL(info.streamURL) {
+            // 吹き替えのある動画では、フォールバックでも元の音声だけに絞る（未フォールバック時）
+            if !hasFallenBackFromOriginalAudio,
+               let master = hlsMaster,
+               let item = HLSFilteredMasterLoader.makeOriginalAudioPlayerItem(master: master) {
+                item.preferredPeakBitRate = 300_000
+                return (item, .originalAudioMaster)
+            }
             let item = AVPlayerItem(url: info.streamURL)
             item.preferredPeakBitRate = 300_000
-            return item
+            return (item, .standard)
         }
         let asset = StreamResourceLoader.makeAsset(realURL: info.streamURL, userAgent: YouTubeConstants.visionOSUserAgent)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 60
         item.preferredPeakBitRate = 300_000
-        return item
+        return (item, .standard)
     }
 
     /// 再生位置・再生/停止状態・再生速度を保ったまま現在の AVPlayerItem を差し替える。
     private func replaceCurrentItemPreservingState(
         info: VideoInfo,
         forceAudioOnlyFallback: Bool = false,
-        forceAutoQuality: Bool = false
+        forceAutoQuality: Bool = false,
+        forceOriginalAudioFallback: Bool = false
     ) {
         guard let player else { return }
         let rawCurrentTime = player.currentTime()
@@ -685,7 +732,7 @@ final class PlayerViewModel {
         } else {
             targetTime = .zero
         }
-        let isFallback = forceAudioOnlyFallback || forceAutoQuality
+        let isFallback = forceAudioOnlyFallback || forceAutoQuality || forceOriginalAudioFallback
         let currentlyPlaying = player.rate != 0 || player.timeControlStatus != .paused
         let wasPlaying = isFallback ? (currentlyPlaying || shouldPlayAfterSwitch) : currentlyPlaying
         if !isFallback {
@@ -697,14 +744,26 @@ final class PlayerViewModel {
         itemGeneration += 1
         let gen = itemGeneration
 
-        let (newItem, itemKind, appliedQuality): (AVPlayerItem, PlaybackItemKind, VideoQuality) = if forceAudioOnlyFallback {
-            (makeFallbackAudioOnlyItem(info: info), .standard, .auto)
+        let newItem: AVPlayerItem
+        let itemKind: PlaybackItemKind
+        let appliedQuality: VideoQuality
+        if forceOriginalAudioFallback {
+            if isAudioOnly {
+                let fallback = makeFallbackAudioOnlyItemWithMeta(info: info, hlsMaster: nil)
+                (newItem, itemKind, appliedQuality) = (fallback.item, fallback.itemKind, .auto)
+            } else {
+                (newItem, itemKind, appliedQuality) = (AVPlayerItem(url: info.streamURL), .standard, .auto)
+            }
+        } else if forceAudioOnlyFallback {
+            let fallback = makeFallbackAudioOnlyItemWithMeta(info: info, hlsMaster: hlsMasterPlaylist)
+            (newItem, itemKind, appliedQuality) = (fallback.item, fallback.itemKind, .auto)
         } else if forceAutoQuality {
-            makePlayerItemWithMeta(info: info, audioOnly: false, quality: .auto, hlsMaster: hlsMasterPlaylist)
+            (newItem, itemKind, appliedQuality) = makePlayerItemWithMeta(info: info, audioOnly: false, quality: .auto, hlsMaster: hlsMasterPlaylist)
         } else {
-            makePlayerItemWithMeta(info: info, audioOnly: isAudioOnly, quality: selectedVideoQuality, hlsMaster: hlsMasterPlaylist)
+            (newItem, itemKind, appliedQuality) = makePlayerItemWithMeta(info: info, audioOnly: isAudioOnly, quality: selectedVideoQuality, hlsMaster: hlsMasterPlaylist)
         }
         appliedVideoQuality = appliedQuality
+        currentItemKind = itemKind
 
         player.replaceCurrentItem(with: newItem)
         StreamResourceLoader.attachPlayer(player, to: newItem)
@@ -813,6 +872,13 @@ final class PlayerViewModel {
                 appliedVideoQuality = .auto
                 strixLog("固定画質（\(failedQuality.displayName)）失敗のため自動画質へフォールバック: \(error?.localizedDescription ?? "unknown")")
                 replaceCurrentItemPreservingState(info: info, forceAutoQuality: true)
+                return
+            }
+        case .originalAudioMaster:
+            if itemStatus == .failed, !hasFallenBackFromOriginalAudio, let info = videoInfo {
+                hasFallenBackFromOriginalAudio = true
+                strixLog("元の音声に絞ったマスター失敗のため通常 HLS へフォールバック: \(error?.localizedDescription ?? "unknown")")
+                replaceCurrentItemPreservingState(info: info, forceOriginalAudioFallback: true)
                 return
             }
         case .standard:
