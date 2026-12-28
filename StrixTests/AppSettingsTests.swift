@@ -63,7 +63,7 @@ struct AppSettingsTests {
             }),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in nil }
+            hlsMasterFetcher: { _, _ in nil }
         )
         defer { vmOff.cleanup() }
         await vmOff.load(videoID: "vidResume", modelContext: ctx)
@@ -106,7 +106,7 @@ struct AppSettingsTests {
             ),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in nil }
+            hlsMasterFetcher: { _, _ in nil }
         )
         defer { vm.cleanup() }
 

@@ -173,10 +173,18 @@ struct HLSMasterPlaylist: Sendable {
     // MARK: - ネットワーク取得
 
     /// 再生開始を長く待たせないための短いタイムアウト付き URLSession
-    private static let fetchSession: URLSession = {
+    private static let shortFetchSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 4.0
         config.timeoutIntervalForResource = 5.0
+        return URLSession(configuration: config)
+    }()
+
+    /// 自動画質の裏プリフェッチ用 URLSession（再生開始を待たせないため 15 秒まで許容）
+    private static let prefetchFetchSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15.0
+        config.timeoutIntervalForResource = 15.0
         return URLSession(configuration: config)
     }()
 
@@ -184,8 +192,9 @@ struct HLSMasterPlaylist: Sendable {
     static func fetch(from url: URL, timeout: TimeInterval = 4.0) async -> HLSMasterPlaylist? {
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
+        let session = timeout <= 5.0 ? shortFetchSession : prefetchFetchSession
         do {
-            let (data, response) = try await fetchSession.data(for: request)
+            let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 strixLog("HLSMasterPlaylist 取得失敗: HTTP \(http.statusCode)")
                 return nil
@@ -194,7 +203,9 @@ struct HLSMasterPlaylist: Sendable {
             guard text.contains("#EXTM3U") else { return nil }
             return HLSMasterPlaylist(text: text, baseURL: url)
         } catch {
-            strixLog("HLSMasterPlaylist 取得エラー: \(error.localizedDescription)")
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                strixLog("HLSMasterPlaylist 取得エラー: \(error.localizedDescription)")
+            }
             return nil
         }
     }

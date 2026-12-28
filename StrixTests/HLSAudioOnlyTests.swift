@@ -70,8 +70,8 @@ struct HLSAudioOnlyTests {
         }
         UserDefaults.standard.set(true, forKey: "isAudioOnly")
 
-        let masterURL = URL(string: "https://example.com/master.m3u8")!
-        let audioURL = "https://example.com/audio234.m3u8"
+        let masterURL = URL(string: "https://192.0.2.1/master.m3u8")!
+        let audioURL = "https://192.0.2.1/audio234.m3u8"
         let master = HLSMasterPlaylist(text: """
         #EXTM3U
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,URI="\(audioURL)"
@@ -84,7 +84,7 @@ struct HLSAudioOnlyTests {
                 VideoInfo(streamURL: masterURL, title: "音声テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
             }),
             contentClient: .mock(),
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vm.cleanup() }
 
@@ -107,10 +107,214 @@ struct HLSAudioOnlyTests {
         vm.handleItemFailure(URLError(.timedOut), generation: audioGen, itemKind: .audioOnlyPlaylist)
         #expect(vm.streamError == nil)
 
-        // フォールバック先も失敗したら streamError が設定される
+        // フォールバック先も失敗したら streamError が設定され、プレイヤーも停止する
         let fallbackGen = vm.itemGeneration
-        vm.handleItemFailure(URLError(.badServerResponse), generation: fallbackGen, itemKind: .standard)
+        vm.handleItemFailure(URLError(.badServerResponse), generation: fallbackGen, itemKind: .standard, itemStatus: .failed)
         #expect(vm.streamError != nil)
+        #expect(vm.player?.rate == 0)
+    }
+
+    // MARK: R1: 読み込み中のキャンセル・cleanup で再生開始しない & エラーにしない
+
+    @MainActor
+    @Test func cancellingLoadDuringMasterFetchDoesNotStartPlaybackOrSetError() async throws {
+        let suiteName = "strix.test.r1.cancel.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.isAudioOnly = true
+
+        let masterURL = URL(string: "https://192.0.2.1/master.m3u8")!
+        var fetchContinuation: CheckedContinuation<HLSMasterPlaylist?, Never>?
+
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "キャンセルテスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in
+                await withCheckedContinuation { cont in
+                    fetchContinuation = cont
+                }
+            }
+        )
+        defer { vm.cleanup() }
+
+        let ctx = try makeInMemoryContext()
+        let loadTask = Task {
+            await vm.load(videoID: "vidCancel", modelContext: ctx)
+        }
+        // hlsMasterFetcher に入るまで待つ
+        while fetchContinuation == nil {
+            await Task.yield()
+        }
+        loadTask.cancel()
+        fetchContinuation?.resume(returning: nil)
+        await loadTask.value
+
+        #expect(vm.player == nil)
+        #expect(vm.streamError == nil)
+    }
+
+    @MainActor
+    @Test func cleanupDuringMasterFetchInvalidatesLoadAndDoesNotStartPlayback() async throws {
+        let suiteName = "strix.test.r1.cleanup.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.isAudioOnly = true
+
+        let masterURL = URL(string: "https://192.0.2.1/master.m3u8")!
+        let master = HLSMasterPlaylist(text: """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,URI="https://example.com/audio234.m3u8"
+        """)
+        var fetchContinuation: CheckedContinuation<HLSMasterPlaylist?, Never>?
+
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "クローズテスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in
+                await withCheckedContinuation { cont in
+                    fetchContinuation = cont
+                }
+            }
+        )
+
+        let ctx = try makeInMemoryContext()
+        let loadTask = Task {
+            await vm.load(videoID: "vidClose", modelContext: ctx)
+        }
+        while fetchContinuation == nil {
+            await Task.yield()
+        }
+        vm.cleanup()
+        fetchContinuation?.resume(returning: master)
+        await loadTask.value
+
+        #expect(vm.player == nil)
+        #expect(vm.streamError == nil)
+        #expect(vm.loadedVideoID == nil)
+    }
+
+    @MainActor
+    @Test func cancellationErrorFromFetchVideoDoesNotSetStreamError() async throws {
+        let suiteName = "strix.test.r1.fetchcancel.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in throw CancellationError() }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in nil }
+        )
+        defer { vm.cleanup() }
+
+        let ctx = try makeInMemoryContext()
+        await vm.load(videoID: "vidCancelErr", modelContext: ctx)
+
+        #expect(vm.player == nil)
+        #expect(vm.streamError == nil)
+    }
+
+    // MARK: R2: フォールバック時に失敗アイテムの currentTime が 0 でも移動先を引き継ぐ
+
+    @MainActor
+    @Test func audioOnlyFallbackPreservesResumePositionWhenFailedItemCurrentTimeIsZero() async throws {
+        let suiteName = "strix.test.r2.resume.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.isAudioOnly = true
+        settings.resumePlayback = true
+
+        let masterURL = URL(string: "https://192.0.2.1/master.m3u8")!
+        let audioURL = "https://example.com/broken-audio.m3u8"
+        let master = HLSMasterPlaylist(text: """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,URI="\(audioURL)"
+        """)
+
+        let ctx = try makeInMemoryContext()
+        let watched = WatchedVideo(videoID: "vidResumeFallback", title: "続きからテスト", thumbnailURL: "")
+        watched.playbackPosition = 48.0
+        watched.videoDuration = 300.0
+        ctx.insert(watched)
+        try ctx.save()
+
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "続きからテスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in master }
+        )
+        defer { vm.cleanup() }
+
+        await vm.load(videoID: "vidResumeFallback", modelContext: ctx)
+        #expect(vm.lastRequestedSeekSeconds == 48.0)
+
+        // currentTime == 0 のまま音声専用アイテムが失敗 → フォールバック後も 48.0 秒へシークする
+        let gen = vm.itemGeneration
+        vm.handleItemFailure(URLError(.cannotLoadFromNetwork), generation: gen, itemKind: .audioOnlyPlaylist)
+
+        #expect(vm.streamError == nil)
+        #expect((vm.player?.currentItem?.asset as? AVURLAsset)?.url == masterURL)
+        #expect(vm.lastRequestedSeekSeconds == 48.0)
+        #expect(vm.pendingSeekTime?.seconds == 48.0)
+    }
+
+    // MARK: R3: 一時的な AVPlayerItemFailedToPlayToEndTime ではエラー画面にしない
+
+    @MainActor
+    @Test func transientFailedToPlayToEndTimeDoesNotSetStreamErrorWhenItemNotFailed() async throws {
+        let suiteName = "strix.test.r3.transient.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.isAudioOnly = false
+
+        let masterURL = URL(string: "https://192.0.2.1/master.m3u8")!
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "一時切断テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in nil }
+        )
+        defer { vm.cleanup() }
+
+        let ctx = try makeInMemoryContext()
+        await vm.load(videoID: "vidTransient", modelContext: ctx)
+        let item = try #require(vm.player?.currentItem)
+        #expect(item.status != .failed)
+
+        // item.status != .failed の状態で FailedToPlayToEndTime が来ても streamError を立てない
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.networkConnectionLost)]
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(vm.streamError == nil)
+
+        // itemStatus == .readyToPlay で直接呼ばれても streamError にしない
+        let gen = vm.itemGeneration
+        vm.handleItemFailure(URLError(.timedOut), generation: gen, itemKind: .standard, itemStatus: .readyToPlay)
+        #expect(vm.streamError == nil)
+
+        // itemStatus == .failed のときだけ streamError を立てて player を止める
+        vm.handleItemFailure(URLError(.cannotLoadFromNetwork), generation: gen, itemKind: .standard, itemStatus: .failed)
+        #expect(vm.streamError != nil)
+        #expect(vm.player?.rate == 0)
     }
 
     @MainActor
@@ -124,8 +328,8 @@ struct HLSAudioOnlyTests {
         UserDefaults.standard.set(false, forKey: "isAudioOnly")
         UserDefaults.standard.set(Float(1.5), forKey: "playbackRate")
 
-        let masterURL = URL(string: "https://example.com/master.m3u8")!
-        let audioURL = "https://example.com/audio234.m3u8"
+        let masterURL = URL(string: "https://192.0.2.1/master.m3u8")!
+        let audioURL = "https://192.0.2.1/audio234.m3u8"
         let master = HLSMasterPlaylist(text: """
         #EXTM3U
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,URI="\(audioURL)"
@@ -136,7 +340,7 @@ struct HLSAudioOnlyTests {
                 VideoInfo(streamURL: masterURL, title: "切替テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
             }),
             contentClient: .mock(),
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vm.cleanup() }
 

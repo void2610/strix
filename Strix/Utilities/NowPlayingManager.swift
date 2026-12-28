@@ -76,10 +76,14 @@ final class NowPlayingManager {
     private var positionUpdateTask: Task<Void, Never>?
     /// サムネイル取得タスク（曲切替・stop 時にキャンセルする）
     private var artworkTask: Task<Void, Never>?
+    /// 前の曲の表示を維持しながら次曲の画像を待つタイムアウトタスク
+    private var transitionTimeoutTask: Task<Void, Never>?
     /// バックグラウンドでのサムネイル取得を守るタスク
     private var artworkBackgroundTask: BackgroundTaskToken?
     /// 曲切替ごとに増やす世代番号。古い曲の画像取得結果を捨てるために使う
     private var generation = 0
+    /// 前の曲の表示を保ったまま次曲の画像を待っている間は true（位置更新で新旧が混ざるのを防ぐ）
+    private var isPendingTrackTransition = false
     /// 位置更新と画像更新が共通で読み書きする単一の Now Playing 辞書
     private(set) var currentInfo: [String: Any] = [:]
 
@@ -88,6 +92,7 @@ final class NowPlayingManager {
     private let cachedArtworkProvider: @MainActor (URL) -> UIImage?
     private let artworkFetcher: @MainActor (URL) async throws -> UIImage
     private let artworkRetryDelay: Duration
+    private let artworkTransitionTimeout: Duration
     private let positionUpdateInterval: Duration
     private let makeBackgroundTask: @MainActor (String) -> BackgroundTaskToken
 
@@ -101,6 +106,7 @@ final class NowPlayingManager {
             try await ImagePipeline.shared.image(for: url)
         },
         artworkRetryDelay: Duration = .milliseconds(300),
+        artworkTransitionTimeout: Duration = .seconds(1),
         positionUpdateInterval: Duration = .milliseconds(500),
         makeBackgroundTask: @escaping @MainActor (String) -> BackgroundTaskToken = { name in
             BackgroundTaskToken(name: name)
@@ -111,6 +117,7 @@ final class NowPlayingManager {
         self.cachedArtworkProvider = cachedArtworkProvider
         self.artworkFetcher = artworkFetcher
         self.artworkRetryDelay = artworkRetryDelay
+        self.artworkTransitionTimeout = artworkTransitionTimeout
         self.positionUpdateInterval = positionUpdateInterval
         self.makeBackgroundTask = makeBackgroundTask
 
@@ -133,6 +140,8 @@ final class NowPlayingManager {
         let expectedGeneration = generation
         artworkTask?.cancel()
         artworkTask = nil
+        transitionTimeoutTask?.cancel()
+        transitionTimeoutTask = nil
         artworkBackgroundTask?.end()
         artworkBackgroundTask = nil
 
@@ -153,10 +162,13 @@ final class NowPlayingManager {
     /// PiP 中に onDisappear → stop() で参照が失われても start(new) で旧プレイヤーを確実に停止できる。
     func stop() {
         generation += 1
+        isPendingTrackTransition = false
         positionUpdateTask?.cancel()
         positionUpdateTask = nil
         artworkTask?.cancel()
         artworkTask = nil
+        transitionTimeoutTask?.cancel()
+        transitionTimeoutTask = nil
         artworkBackgroundTask?.end()
         artworkBackgroundTask = nil
         currentInfo = [:]
@@ -165,8 +177,9 @@ final class NowPlayingManager {
 
     /// 単一の `currentInfo` を更新して再生位置・再生速度・長さを反映する。
     /// アートワークやタイトル、アーティスト名を消さずに更新する。
+    /// 次曲の画像を待って前の表示を保っている間は何も書き換えない。
     func refreshPlaybackPosition() {
-        guard let player, !currentInfo.isEmpty else { return }
+        guard !isPendingTrackTransition, let player, !currentInfo.isEmpty else { return }
         let elapsed = CMTimeGetSeconds(player.currentTime())
         if elapsed.isFinite {
             currentInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
@@ -257,12 +270,11 @@ final class NowPlayingManager {
 
     // MARK: - Now Playing 情報
 
-    private func updateNowPlayingInfo(
+    private func buildNowPlayingInfo(
         title: String,
         artist: String?,
-        thumbnailURL: String,
-        generation expectedGeneration: Int
-    ) {
+        artworkImage: UIImage?
+    ) -> [String: Any] {
         // 前の曲のジャケットを引き継がないよう新しい辞書を作る
         var info: [String: Any] = [
             MPMediaItemPropertyTitle:             title,
@@ -273,8 +285,6 @@ final class NowPlayingManager {
         if let artist, !artist.isEmpty {
             info[MPMediaItemPropertyArtist] = artist
         }
-
-        // 再生時間・現在位置
         if let duration = player?.currentItem?.duration, duration.isNumeric {
             info[MPMediaItemPropertyPlaybackDuration] = CMTimeGetSeconds(duration)
         }
@@ -284,21 +294,60 @@ final class NowPlayingManager {
                 info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = seconds
             }
         }
+        if let artworkImage {
+            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(from: artworkImage)
+        }
+        return info
+    }
 
+    private func updateNowPlayingInfo(
+        title: String,
+        artist: String?,
+        thumbnailURL: String,
+        generation expectedGeneration: Int
+    ) {
         let url = URL(string: thumbnailURL)
         // キャッシュから同期で取れるなら題名と同時にジャケットを入れる
         if let url, let cachedImage = cachedArtworkProvider(url) {
-            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(from: cachedImage)
-            currentInfo = info
+            isPendingTrackTransition = false
+            currentInfo = buildNowPlayingInfo(title: title, artist: artist, artworkImage: cachedImage)
             publishNowPlayingInfo()
             return
         }
 
-        currentInfo = info
-        publishNowPlayingInfo()
+        // 最初の 1 曲目、または URL 無しのときは待たずにすぐ出す
+        let hasPreviousDisplay = !currentInfo.isEmpty
+        guard let url else {
+            isPendingTrackTransition = false
+            currentInfo = buildNowPlayingInfo(title: title, artist: artist, artworkImage: nil)
+            publishNowPlayingInfo()
+            return
+        }
+
+        if hasPreviousDisplay {
+            // 前の曲の表示があるときは、ジャケット無しの瞬間を避けるため最長 1 秒待つ。
+            // 待つ間は前の表示を保ち、位置や長さだけ新曲の値にしない。
+            isPendingTrackTransition = true
+            let timeout = artworkTransitionTimeout
+            transitionTimeoutTask = Task { [weak self] in
+                if timeout > .zero {
+                    try? await Task.sleep(for: timeout)
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.generation == expectedGeneration,
+                      self.isPendingTrackTransition else { return }
+                self.isPendingTrackTransition = false
+                self.currentInfo = self.buildNowPlayingInfo(title: title, artist: artist, artworkImage: nil)
+                self.publishNowPlayingInfo()
+            }
+        } else {
+            isPendingTrackTransition = false
+            currentInfo = buildNowPlayingInfo(title: title, artist: artist, artworkImage: nil)
+            publishNowPlayingInfo()
+        }
 
         // 未取得のサムネイルはバックグラウンドタスクで保護しつつ非同期取得する（失敗時は 1 回だけリトライ）
-        guard let url else { return }
         let bgTask = makeBackgroundTask("Strix.NowPlayingArtwork")
         artworkBackgroundTask = bgTask
         artworkTask = Task { [weak self] in
@@ -328,10 +377,20 @@ final class NowPlayingManager {
             }
             guard !Task.isCancelled,
                   let self,
-                  self.generation == expectedGeneration,
-                  let uiImage = fetchedImage else { return }
-            self.currentInfo[MPMediaItemPropertyArtwork] = Self.makeArtwork(from: uiImage)
-            self.publishNowPlayingInfo()
+                  self.generation == expectedGeneration else { return }
+            self.transitionTimeoutTask?.cancel()
+            self.transitionTimeoutTask = nil
+
+            if self.isPendingTrackTransition {
+                // 待機中に画像が揃った（または 2 回とも失敗した）→ ここで新曲へ一気に差し替える
+                self.isPendingTrackTransition = false
+                self.currentInfo = self.buildNowPlayingInfo(title: title, artist: artist, artworkImage: fetchedImage)
+                self.publishNowPlayingInfo()
+            } else if let uiImage = fetchedImage {
+                // 先に題名を出した後で画像が届いた → アートワークを追加して反映
+                self.currentInfo[MPMediaItemPropertyArtwork] = Self.makeArtwork(from: uiImage)
+                self.publishNowPlayingInfo()
+            }
         }
     }
 

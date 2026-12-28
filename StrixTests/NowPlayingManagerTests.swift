@@ -111,7 +111,7 @@ struct NowPlayingManagerTests {
         #expect(latest?[MPNowPlayingInfoPropertyPlaybackRate] != nil)
     }
 
-    @Test func doesNotShowPreviousArtworkWhileNextTrackImageIsLoading() async {
+    @Test func firstTrackPublishesImmediatelyAndSubsequentTrackWaitsAtomicallyWithoutMixingPosition() async {
         var published: [[String: Any]?] = []
         let imageA = makeTestImage(width: 12, height: 12, color: .red)
         let imageB = makeTestImage(width: 24, height: 24, color: .blue)
@@ -129,26 +129,82 @@ struct NowPlayingManagerTests {
                 }
             },
             artworkRetryDelay: .zero,
+            artworkTransitionTimeout: .seconds(1),
+            positionUpdateInterval: .seconds(60),
+            makeBackgroundTask: makeNoopBackgroundTask()
+        )
+        defer { manager.stop() }
+
+        // 最初の 1 曲はすぐ出す
+        manager.start(player: AVPlayer(), title: "曲A", artist: "ChA", thumbnailURL: "https://example.com/trackA.jpg")
+        #expect(published.count == 1)
+        #expect(published.last.flatMap { $0 }?[MPMediaItemPropertyTitle] as? String == "曲A")
+        #expect((published.last.flatMap { $0 }?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)?.bounds.size == CGSize(width: 12, height: 12))
+
+        // 前の曲の表示がある状態で曲Bへ切り替え: 待機中は前の表示を保ち、位置更新も混ぜない
+        let playerB = AVPlayer(playerItem: AVPlayerItem(url: URL(string: "https://example.com/b.m3u8")!))
+        manager.start(player: playerB, title: "曲B", artist: "ChB", thumbnailURL: "https://example.com/trackB.jpg")
+        #expect(published.count == 1)
+        #expect(manager.currentInfo[MPMediaItemPropertyTitle] as? String == "曲A")
+        #expect((manager.currentInfo[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)?.bounds.size == CGSize(width: 12, height: 12))
+
+        // 待機中に位置更新が走っても前の表示を書き換えない
+        manager.refreshPlaybackPosition()
+        #expect(published.count == 1)
+        #expect(manager.currentInfo[MPMediaItemPropertyTitle] as? String == "曲A")
+
+        // 1 秒以内に画像が届くと、題名・チャンネル名・ジャケットが同時に差し替わる（ジャケット無しの瞬間がない）
+        await Task.yield()
+        trackBContinuation?.resume(returning: imageB)
+        try? await Task.sleep(for: .milliseconds(30))
+
+        #expect(published.count == 2)
+        let resolvedB = published.last.flatMap { $0 }
+        #expect(resolvedB?[MPMediaItemPropertyTitle] as? String == "曲B")
+        #expect(resolvedB?[MPMediaItemPropertyArtist] as? String == "ChB")
+        #expect((resolvedB?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)?.bounds.size == CGSize(width: 24, height: 24))
+    }
+
+    @Test func subsequentTrackPublishesTitleAfterTimeoutThenAppendsArtwork() async {
+        var published: [[String: Any]?] = []
+        let imageA = makeTestImage(width: 12, height: 12, color: .red)
+        let imageB = makeTestImage(width: 28, height: 28, color: .green)
+        var trackBContinuation: CheckedContinuation<UIImage, Error>?
+
+        let manager = NowPlayingManager(
+            registerSystemObservers: false,
+            nowPlayingInfoSink: { published.append($0) },
+            cachedArtworkProvider: { url in
+                url.absoluteString.contains("trackA") ? imageA : nil
+            },
+            artworkFetcher: { _ in
+                try await withCheckedThrowingContinuation { cont in
+                    trackBContinuation = cont
+                }
+            },
+            artworkRetryDelay: .zero,
+            artworkTransitionTimeout: .milliseconds(50),
             positionUpdateInterval: .seconds(60),
             makeBackgroundTask: makeNoopBackgroundTask()
         )
         defer { manager.stop() }
 
         manager.start(player: AVPlayer(), title: "曲A", artist: "ChA", thumbnailURL: "https://example.com/trackA.jpg")
-        #expect((published.last.flatMap { $0 }?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)?.bounds.size == CGSize(width: 12, height: 12))
-
         manager.start(player: AVPlayer(), title: "曲B", artist: "ChB", thumbnailURL: "https://example.com/trackB.jpg")
-        // 曲Bの画像が取れる前は、曲Aのジャケットが残っていないこと
-        let immediateB = published.last.flatMap { $0 }
-        #expect(immediateB?[MPMediaItemPropertyTitle] as? String == "曲B")
-        #expect(immediateB?[MPMediaItemPropertyArtwork] == nil)
 
-        await Task.yield()
+        // タイムアウト経過 → 前のジャケットを混ぜずに題名・チャンネル名を先に出す
+        try? await Task.sleep(for: .milliseconds(100))
+        let timedOutB = published.last.flatMap { $0 }
+        #expect(timedOutB?[MPMediaItemPropertyTitle] as? String == "曲B")
+        #expect(timedOutB?[MPMediaItemPropertyArtist] as? String == "ChB")
+        #expect(timedOutB?[MPMediaItemPropertyArtwork] == nil)
+
+        // あとから画像が届いたら追加で反映される
         trackBContinuation?.resume(returning: imageB)
         try? await Task.sleep(for: .milliseconds(30))
-
-        let resolvedB = published.last.flatMap { $0 }
-        #expect((resolvedB?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)?.bounds.size == CGSize(width: 24, height: 24))
+        let withArtworkB = published.last.flatMap { $0 }
+        #expect(withArtworkB?[MPMediaItemPropertyTitle] as? String == "曲B")
+        #expect((withArtworkB?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)?.bounds.size == CGSize(width: 28, height: 28))
     }
 
     @Test func artworkFetchRetriesExactlyOnceOnFailure() async {

@@ -165,7 +165,7 @@ struct PlayerViewModelVideoQualityTests {
             }),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vm.cleanup() }
 
@@ -204,7 +204,7 @@ struct PlayerViewModelVideoQualityTests {
             }),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vm.cleanup() }
 
@@ -240,7 +240,7 @@ struct PlayerViewModelVideoQualityTests {
             }),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vmProg.cleanup() }
         await vmProg.load(videoID: "prog", modelContext: ctx)
@@ -254,7 +254,7 @@ struct PlayerViewModelVideoQualityTests {
             }),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vmLocal.cleanup() }
         await vmLocal.load(videoID: "local", modelContext: ctx)
@@ -269,11 +269,106 @@ struct PlayerViewModelVideoQualityTests {
             }),
             contentClient: .mock(),
             settings: settings,
-            hlsMasterFetcher: { _ in master }
+            hlsMasterFetcher: { _, _ in master }
         )
         defer { vmAudio.cleanup() }
         await vmAudio.load(videoID: "audio", modelContext: ctx)
         #expect(!vmAudio.canSelectVideoQuality)
+    }
+
+    // MARK: R2: 固定画質切替後に currentTime == 0 で失敗しても切替前位置を維持
+
+    @Test func fixedQualityFallbackPreservesSwitchPositionWhenFailedItemCurrentTimeIsZero() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.defaultVideoQuality = .p360
+
+        let masterURL = URL(string: "https://example.invalid/master.m3u8")!
+        let master = sampleMaster
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "画質位置保持", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in master },
+            prefetchRetryDelay: .zero
+        )
+        defer { vm.cleanup() }
+
+        let ctx = try makeInMemoryContext()
+        await vm.load(videoID: "vidPos", modelContext: ctx)
+
+        // 72 秒へ移動した直後に 720p へ切り替え、新アイテムが currentTime == 0 のまま失敗するケース
+        vm.seek(to: 72.0)
+        vm.selectVideoQuality(.p720)
+        #expect(vm.lastRequestedSeekSeconds == 72.0)
+
+        let gen = vm.itemGeneration
+        vm.handleItemFailure(URLError(.cannotDecodeContentData), generation: gen, itemKind: .fixedQuality(.p720))
+
+        #expect(vm.streamError == nil)
+        #expect(vm.appliedVideoQuality == .auto)
+        #expect(vm.lastRequestedSeekSeconds == 72.0)
+        #expect(vm.pendingSeekTime?.seconds == 72.0)
+    }
+
+    // MARK: R5: 自動画質の裏先読みは 15 秒タイムアウト & 失敗時 1 回再試行
+
+    @Test func autoQualityPrefetchUses15SecondTimeoutAndRetriesOnce() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.defaultVideoQuality = .auto
+
+        let masterURL = URL(string: "https://example.com/master.m3u8")!
+        let master = sampleMaster
+        var recordedTimeouts: [TimeInterval] = []
+        var attempts = 0
+
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "自動先読みリトライ", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, timeout in
+                recordedTimeouts.append(timeout)
+                attempts += 1
+                return attempts == 1 ? nil : master
+            },
+            prefetchRetryDelay: .zero
+        )
+        defer { vm.cleanup() }
+
+        let ctx = try makeInMemoryContext()
+        await vm.load(videoID: "vidPrefetch", modelContext: ctx)
+        try? await Task.sleep(for: .milliseconds(50))
+
+        #expect(attempts == 2)
+        #expect(recordedTimeouts == [15.0, 15.0])
+        #expect(vm.hlsMasterPlaylist != nil)
+        #expect(vm.canSelectVideoQuality)
+
+        // 固定画質指定時は短いタイムアウト（4 秒）で同期取得する
+        var blockingTimeouts: [TimeInterval] = []
+        settings.defaultVideoQuality = .p360
+        let vmFixed = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "固定同期取得", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, timeout in
+                blockingTimeouts.append(timeout)
+                return master
+            }
+        )
+        defer { vmFixed.cleanup() }
+
+        await vmFixed.load(videoID: "vidBlocking", modelContext: ctx)
+        #expect(blockingTimeouts == [4.0])
     }
 }
 

@@ -109,10 +109,16 @@ final class PlayerViewModel {
                          channelAvatarURL: info.channelAvatarURL)
     }
 
+    /// 再生開始を待たせる同期取得のタイムアウト（秒）
+    static let blockingMasterFetchTimeout: TimeInterval = 4.0
+    /// 自動画質時の裏先読みタイムアウト（秒）
+    static let prefetchMasterFetchTimeout: TimeInterval = 15.0
+
     private let youtubeClient: YouTubeClient
     private let contentClient: ContentClient
     private let settings: AppSettings
-    private let hlsMasterFetcher: (URL) async -> HLSMasterPlaylist?
+    private let hlsMasterFetcher: (URL, TimeInterval) async -> HLSMasterPlaylist?
+    private let prefetchRetryDelay: Duration
     /// rate 変更監視トークン（再生再開時に playbackRate を復元するため）
     private var rateObserver: Any?
     /// 動画終端監視トークン（ループ・自動再生で使用）
@@ -123,8 +129,16 @@ final class PlayerViewModel {
     private var itemStatusObservation: NSKeyValueObservation?
     /// AVPlayerItemFailedToPlayToEndTime 通知監視
     private var itemFailedToEndObserver: NSObjectProtocol?
+    /// ロード世代番号（load / cleanup ごとに増やし、閉じた後の遅延完了を無効化する）
+    private var loadGeneration = 0
     /// アイテムの世代番号（差し替え・曲送り・終了で増やし、古い item の失敗を無視する）
     private(set) var itemGeneration = 0
+    /// 失敗フォールバック時に引き継ぐ目標再生位置（続きから再生・切替前の位置）
+    private(set) var pendingSeekTime: CMTime?
+    /// テスト・検証用: 最後にプレイヤーへ要求したシーク先（秒）
+    private(set) var lastRequestedSeekSeconds: Double?
+    /// 切替・開始時に再生を続けるべきだったか（失敗で player.rate が 0 に落ちた際のフォールバック復帰用）
+    private var shouldPlayAfterSwitch = false
     /// 音声専用プレイリストから通常 HLS へ 1 回フォールバック済みか
     private var hasFallenBackFromAudioOnly = false
     /// 固定画質アイテムから自動画質へフォールバック済みか
@@ -142,14 +156,16 @@ final class PlayerViewModel {
         youtubeClient: YouTubeClient = .live,
         contentClient: ContentClient = .live,
         settings: AppSettings = .shared,
-        hlsMasterFetcher: @escaping (URL) async -> HLSMasterPlaylist? = { url in
-            await HLSMasterPlaylist.fetch(from: url)
-        }
+        hlsMasterFetcher: @escaping (URL, TimeInterval) async -> HLSMasterPlaylist? = { url, timeout in
+            await HLSMasterPlaylist.fetch(from: url, timeout: timeout)
+        },
+        prefetchRetryDelay: Duration = .milliseconds(500)
     ) {
         self.youtubeClient = youtubeClient
         self.contentClient = contentClient
         self.settings = settings
         self.hlsMasterFetcher = hlsMasterFetcher
+        self.prefetchRetryDelay = prefetchRetryDelay
         settings.syncFromDefaults()
     }
 
@@ -164,8 +180,12 @@ final class PlayerViewModel {
 
     /// プレイヤー終了・破棄時に全 observer とバックグラウンドタスクを確実に外す
     func cleanup() {
+        loadGeneration += 1
+        loadedVideoID = nil
         clearItemObservers()
         itemGeneration += 1
+        pendingSeekTime = nil
+        shouldPlayAfterSwitch = false
         hlsMasterFetchTask?.cancel()
         hlsMasterFetchTask = nil
         audioSwitchTask?.cancel()
@@ -195,9 +215,14 @@ final class PlayerViewModel {
         // 前の動画の再生位置を保存してから切り替える
         savePlaybackPosition(modelContext: modelContext)
         // 再ロード時: 前のプレイヤーの監視を全て外して状態をリセットする
+        loadGeneration += 1
+        let expectedLoadGen = loadGeneration
         loadedVideoID = videoID
         clearItemObservers()
         itemGeneration += 1
+        pendingSeekTime = nil
+        lastRequestedSeekSeconds = nil
+        shouldPlayAfterSwitch = false
         hlsMasterFetchTask?.cancel()
         hlsMasterFetchTask = nil
         audioSwitchTask?.cancel()
@@ -236,13 +261,13 @@ final class PlayerViewModel {
         isBotDetected = false
 
         // ストリームと関連動画とコメントを並列取得
-        async let streamTask: Void = loadStream(videoID: videoID, modelContext: modelContext)
-        async let relatedTask: Void = loadRelated(videoID: videoID)
-        async let commentsTask: Void = loadComments(videoID: videoID)
+        async let streamTask: Void = loadStream(videoID: videoID, expectedLoadGen: expectedLoadGen, modelContext: modelContext)
+        async let relatedTask: Void = loadRelated(videoID: videoID, expectedLoadGen: expectedLoadGen)
+        async let commentsTask: Void = loadComments(videoID: videoID, expectedLoadGen: expectedLoadGen)
         _ = await (streamTask, relatedTask, commentsTask)
     }
 
-    private func loadStream(videoID: String, modelContext: ModelContext) async {
+    private func loadStream(videoID: String, expectedLoadGen: Int, modelContext: ModelContext) async {
         // バックグラウンドでの次曲取得〜再生開始までを保護し、完了・失敗・キャンセルのいずれでも必ず終了する
         let streamBackgroundTask = BackgroundTaskToken(name: "Strix.LoadStream")
         defer {
@@ -259,25 +284,44 @@ final class PlayerViewModel {
             } else {
                 info = try await youtubeClient.fetchVideo(videoID)
             }
-            guard loadedVideoID == videoID else { return }
+            guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
             videoInfo = info
 
             // 音声のみモードまたは固定画質指定時は短いタイムアウトで HLS マスターを取得する。
-            // 通常モードかつ自動画質時は再生開始を待たせずに裏でプリフェッチしておく。
+            // 通常モードかつ自動画質時は再生開始を待たせずに裏でプリフェッチしておく（15 秒・失敗時 1 回再試行）。
             if Self.isHLSURL(info.streamURL) {
                 if isAudioOnly || selectedVideoQuality != .auto {
-                    hlsMasterPlaylist = await hlsMasterFetcher(info.streamURL)
-                    guard loadedVideoID == videoID else { return }
+                    hlsMasterPlaylist = await hlsMasterFetcher(info.streamURL, Self.blockingMasterFetchTimeout)
+                    guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
                 } else {
                     let streamURL = info.streamURL
                     let fetcher = hlsMasterFetcher
+                    let retryDelay = prefetchRetryDelay
                     hlsMasterFetchTask = Task { [weak self] in
-                        let master = await fetcher(streamURL)
-                        guard !Task.isCancelled, let self, self.loadedVideoID == videoID else { return }
+                        var master: HLSMasterPlaylist?
+                        for attempt in 0..<2 {
+                            guard !Task.isCancelled else { return }
+                            if let fetched = await fetcher(streamURL, Self.prefetchMasterFetchTimeout) {
+                                master = fetched
+                                break
+                            }
+                            if attempt == 0 {
+                                guard !Task.isCancelled else { return }
+                                if retryDelay > .zero {
+                                    try? await Task.sleep(for: retryDelay)
+                                }
+                            }
+                        }
+                        guard !Task.isCancelled,
+                              let self,
+                              self.loadGeneration == expectedLoadGen,
+                              self.loadedVideoID == videoID else { return }
                         self.hlsMasterPlaylist = master
                     }
                 }
             }
+
+            guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
 
             let (item, itemKind, appliedQuality) = makePlayerItemWithMeta(
                 info: info,
@@ -293,6 +337,7 @@ final class PlayerViewModel {
             player = avPlayer
             itemGeneration += 1
             let currentGen = itemGeneration
+            shouldPlayAfterSwitch = true
             observeItemStatus(for: item, generation: currentGen, itemKind: itemKind)
             itemRevision += 1
             // PiP コントロールで再生再開すると rate が 1.0 に戻るため、
@@ -340,7 +385,13 @@ final class PlayerViewModel {
             }
             saveToHistory(videoID: videoID, info: info, modelContext: modelContext)
         } catch {
-            guard loadedVideoID == videoID else { return }
+            if error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+                || Task.isCancelled
+                || loadGeneration != expectedLoadGen
+                || loadedVideoID != videoID {
+                return
+            }
             streamError = error
             let desc = error.localizedDescription.lowercased()
             isBotDetected = desc.contains("bot") || desc.contains("ログイン") || desc.contains("sign in")
@@ -348,10 +399,10 @@ final class PlayerViewModel {
         }
     }
 
-    private func loadRelated(videoID: String) async {
+    private func loadRelated(videoID: String, expectedLoadGen: Int) async {
         do {
             let result = try await contentClient.fetchRelated(videoID)
-            guard loadedVideoID == videoID else { return }
+            guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
             relatedVideos = result.videos
             ownerAvatarURL = result.ownerAvatarURL
             videoDescription = result.description
@@ -361,9 +412,13 @@ final class PlayerViewModel {
             commentCountText = result.commentCountText
             likeState = result.like
         } catch {
-            strixLog("関連動画取得エラー: \(error.localizedDescription)")
+            if !Task.isCancelled {
+                strixLog("関連動画取得エラー: \(error.localizedDescription)")
+            }
         }
-        isLoadingRelated = false
+        if loadGeneration == expectedLoadGen, loadedVideoID == videoID {
+            isLoadingRelated = false
+        }
     }
 
     /// 評価を切り替える。同じ評価をもう一度押すと取り消す。先に表示を変え、送信に失敗したら戻す。
@@ -383,19 +438,36 @@ final class PlayerViewModel {
 
     /// 指定位置へ移動する（チャプター一覧から呼ぶ）
     func seek(to seconds: Double) {
-        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let target = CMTime(seconds: seconds, preferredTimescale: 600)
+        pendingSeekTime = seconds > 0 ? target : nil
+        lastRequestedSeekSeconds = seconds
+        let expectedGen = itemGeneration
+        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      finished,
+                      self.itemGeneration == expectedGen,
+                      self.player?.currentItem?.status != .failed else { return }
+                self.pendingSeekTime = nil
+            }
+        }
         player?.play()
     }
 
-    private func loadComments(videoID: String) async {
+    private func loadComments(videoID: String, expectedLoadGen: Int) async {
         do {
             let result = try await contentClient.fetchComments(videoID)
+            guard !Task.isCancelled, loadGeneration == expectedLoadGen, loadedVideoID == videoID else { return }
             comments = result.comments
             commentsContinuation = result.continuation
         } catch {
-            strixLog("コメント取得エラー: \(error.localizedDescription)")
+            if !Task.isCancelled {
+                strixLog("コメント取得エラー: \(error.localizedDescription)")
+            }
         }
-        isLoadingComments = false
+        if loadGeneration == expectedLoadGen, loadedVideoID == videoID {
+            isLoadingComments = false
+        }
     }
 
     /// コメントの次ページを読み込む
@@ -498,12 +570,14 @@ final class PlayerViewModel {
 
         if isAudioOnly, hlsMasterPlaylist == nil, Self.isHLSURL(info.streamURL) {
             let expectedVideoID = loadedVideoID
+            let expectedLoadGen = loadGeneration
             let streamURL = info.streamURL
             let fetcher = hlsMasterFetcher
             audioSwitchTask = Task { [weak self] in
-                let master = await fetcher(streamURL)
+                let master = await fetcher(streamURL, Self.blockingMasterFetchTimeout)
                 guard !Task.isCancelled,
                       let self,
+                      self.loadGeneration == expectedLoadGen,
                       self.loadedVideoID == expectedVideoID,
                       self.isAudioOnly else { return }
                 self.hlsMasterPlaylist = master
@@ -602,8 +676,21 @@ final class PlayerViewModel {
         forceAutoQuality: Bool = false
     ) {
         guard let player else { return }
-        let currentTime = player.currentTime()
-        let wasPlaying = player.rate != 0 || player.timeControlStatus != .paused
+        let rawCurrentTime = player.currentTime()
+        let targetTime: CMTime
+        if rawCurrentTime.isValid, rawCurrentTime.isNumeric, rawCurrentTime.seconds > 0 {
+            targetTime = rawCurrentTime
+        } else if let pending = pendingSeekTime, pending.isValid, pending.isNumeric, pending.seconds > 0 {
+            targetTime = pending
+        } else {
+            targetTime = .zero
+        }
+        let isFallback = forceAudioOnlyFallback || forceAutoQuality
+        let currentlyPlaying = player.rate != 0 || player.timeControlStatus != .paused
+        let wasPlaying = isFallback ? (currentlyPlaying || shouldPlayAfterSwitch) : currentlyPlaying
+        if !isFallback {
+            shouldPlayAfterSwitch = currentlyPlaying
+        }
         let targetRate = playbackRate
 
         clearItemObservers()
@@ -625,8 +712,19 @@ final class PlayerViewModel {
         observeItemStatus(for: newItem, generation: gen, itemKind: itemKind)
         itemRevision += 1
 
-        if currentTime.isValid, currentTime.isNumeric, currentTime.seconds > 0 {
-            player.seek(to: currentTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        if targetTime.isValid, targetTime.isNumeric, targetTime.seconds > 0 {
+            pendingSeekTime = targetTime
+            lastRequestedSeekSeconds = targetTime.seconds
+            player.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          finished,
+                          self.itemGeneration == gen,
+                          self.player?.currentItem === newItem,
+                          newItem.status != .failed else { return }
+                    self.pendingSeekTime = nil
+                }
+            }
         }
         if wasPlaying {
             player.play()
@@ -659,7 +757,8 @@ final class PlayerViewModel {
                     self.handleItemFailure(
                         observedItem.error,
                         generation: expectedGen,
-                        itemKind: itemKind
+                        itemKind: itemKind,
+                        itemStatus: .failed
                     )
                 case .unknown:
                     break
@@ -678,7 +777,12 @@ final class PlayerViewModel {
                 guard let self,
                       self.itemGeneration == expectedGen,
                       self.player?.currentItem === item else { return }
-                self.handleItemFailure(err, generation: expectedGen, itemKind: itemKind)
+                self.handleItemFailure(
+                    err,
+                    generation: expectedGen,
+                    itemKind: itemKind,
+                    itemStatus: item.status
+                )
             }
         }
     }
@@ -686,11 +790,12 @@ final class PlayerViewModel {
     /// AVPlayerItem の失敗時のハンドリング。
     /// - 音声専用プレイリスト失敗: 1 回だけ通常 HLS（低ビットレート上限）へ戻す
     /// - 固定画質アイテム失敗: 自動画質（通常 HLS）へ戻して再生を続け、メニュー表示も自動へ合わせる
-    /// - それ以外・フォールバック後の再失敗: `streamError` を設定する
+    /// - それ以外・フォールバック後の再失敗: `itemStatus == .failed` のときだけ `streamError` を設定して再生を止める
     func handleItemFailure(
         _ error: Error?,
         generation expectedGen: Int,
-        itemKind: PlaybackItemKind
+        itemKind: PlaybackItemKind,
+        itemStatus: AVPlayerItem.Status = .failed
     ) {
         guard itemGeneration == expectedGen else { return }
         switch itemKind {
@@ -713,8 +818,13 @@ final class PlayerViewModel {
         case .standard:
             break
         }
+        guard itemStatus == .failed else {
+            strixLog("AVPlayerItem 一時的な再生中断（status=\(itemStatus.rawValue)）: \(error?.localizedDescription ?? "unknown")")
+            return
+        }
         let resolvedError = error ?? YouTubeClientError.streamNotFound
         strixLog("AVPlayerItem 再生失敗: \(resolvedError.localizedDescription)")
+        player?.pause()
         streamError = resolvedError
     }
 
@@ -735,6 +845,7 @@ final class PlayerViewModel {
         guard autoNextVideoID == nil else { return }
         let hideRelated = settings.disableRecommendations
         if isLooping {
+            pendingSeekTime = nil
             player?.seek(to: .zero)
             player?.play()
         } else if !playlistQueue.isEmpty {
@@ -810,7 +921,18 @@ final class PlayerViewModel {
         if ratio >= 0.95 || remaining < 10 { return nil }
 
         let target = CMTime(seconds: record.playbackPosition, preferredTimescale: 600)
-        player?.seek(to: target)
+        pendingSeekTime = target
+        lastRequestedSeekSeconds = record.playbackPosition
+        let expectedGen = itemGeneration
+        player?.seek(to: target) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      finished,
+                      self.itemGeneration == expectedGen,
+                      self.player?.currentItem?.status != .failed else { return }
+                self.pendingSeekTime = nil
+            }
+        }
         return record.playbackPosition
     }
 
