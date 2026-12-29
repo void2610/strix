@@ -645,7 +645,7 @@ struct ChannelViewModelTests {
         ]
         let client = ContentClient.mock(
             fetchChannel: { _ in mockInfo },
-            fetchChannelTab: { _, _ in (mockVideos, nil) }
+            fetchChannelTabContent: { _, _, _ in ChannelTabContent(videos: mockVideos) }
         )
         let vm = ChannelViewModel(contentClient: client)
 
@@ -2675,8 +2675,8 @@ struct ChannelViewModelTabTests {
             fetchChannel: { id in
                 ChannelInfo(channelId: id, name: "テスト", handle: nil, subscriberCount: nil, videoCount: nil, avatarURL: nil, bannerURL: nil)
             },
-            fetchChannelTab: { _, tab in
-                ([mockVideo], nil)
+            fetchChannelTabContent: { _, _, _ in
+                ChannelTabContent(videos: [mockVideo])
             }
         )
         let vm = ChannelViewModel(contentClient: client)
@@ -2699,7 +2699,7 @@ struct ChannelViewModelTabTests {
             fetchChannel: { id in
                 ChannelInfo(channelId: id, name: "テスト", handle: nil, subscriberCount: nil, videoCount: nil, avatarURL: nil, bannerURL: nil)
             },
-            fetchChannelTab: { _, _ in
+            fetchChannelTabContent: { _, _, _ in
                 throw URLError(.badServerResponse)
             }
         )
@@ -2716,12 +2716,12 @@ struct ChannelViewModelTabTests {
             fetchChannel: { id in
                 ChannelInfo(channelId: id, name: "テスト", handle: nil, subscriberCount: nil, videoCount: nil, avatarURL: nil, bannerURL: nil)
             },
-            fetchChannelTab: { _, _ in
-                ([VideoItem(videoId: "v1", title: "初回", channelName: nil, thumbnailURL: nil)], "token1")
+            fetchChannelTabContent: { _, _, _ in
+                ChannelTabContent(videos: [VideoItem(videoId: "v1", title: "初回", channelName: nil, thumbnailURL: nil)], continuation: "token1")
             },
-            fetchChannelTabPage: { _ in
+            fetchChannelContinuation: { _ in
                 callCount += 1
-                return ([VideoItem(videoId: "v2", title: "追加", channelName: nil, thumbnailURL: nil)], nil)
+                return ChannelTabContent(videos: [VideoItem(videoId: "v2", title: "追加", channelName: nil, thumbnailURL: nil)])
             }
         )
         let vm = ChannelViewModel(contentClient: client)
