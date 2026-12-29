@@ -333,6 +333,7 @@ struct ChannelView: View {
     @State private var pageTicker = FrameTicker()
     @State private var showsAbout = false
     @Environment(PlayerCoordinator.self) private var playerCoordinator
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
@@ -354,6 +355,8 @@ struct ChannelView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(Color(.systemBackground), for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        // 背景を systemBackground に固定しているため、文字色も下の中身でなく表示モードに合わせる
+        .toolbarColorScheme(colorScheme, for: .navigationBar)
         .toolbar {
             if let info = vm.channelInfo {
                 ToolbarItemGroup(placement: .topBarTrailing) {
