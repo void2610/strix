@@ -13,7 +13,74 @@ enum ChannelTab: String, CaseIterable {
     case home = "ホーム"
     case videos = "動画"
     case live = "ライブ"
+    case podcasts = "ポッドキャスト"
     case playlists = "再生リスト"
+    case shows = "番組"
+    case releases = "リリース"
+    case posts = "投稿"
+
+    /// タブ未取得時に使う既定の params。実際の応答にタブがあればそちらの params を優先する。
+    var defaultParams: String? {
+        switch self {
+        case .home: return nil
+        case .videos: return "EgZ2aWRlb3PyBgQKAjoA"
+        case .live: return "EgdzdHJlYW1z8gYECgJ6AA%3D%3D"
+        case .podcasts: return "Eghwb2RjYXN0c_IGBQoDugEA"
+        case .playlists: return "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA"
+        case .shows: return "EgVzaG93c_IGBAoCYgA%3D"
+        case .releases: return nil
+        case .posts: return "EgVwb3N0c_IGBAoCSgA%3D"
+        }
+    }
+
+    /// browse params の先頭フィールド（タブ名）からタブを決める。表示文の言語に依存しない。
+    init?(params: String?) {
+        guard let params,
+              let decoded = params.removingPercentEncoding,
+              let data = Data(base64Encoded: {
+                  var b64 = decoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                  while b64.count % 4 != 0 { b64 += "=" }
+                  return b64
+              }()),
+              data.count > 2, data[0] == 0x12 else { return nil }
+        let length = Int(data[1])
+        guard length > 0, data.count >= 2 + length,
+              let name = String(data: data[2..<(2 + length)], encoding: .utf8) else { return nil }
+        switch name {
+        case "featured": self = .home
+        case "videos": self = .videos
+        case "streams": self = .live
+        case "podcasts": self = .podcasts
+        case "playlists": self = .playlists
+        case "shows": self = .shows
+        case "releases": self = .releases
+        case "posts", "community": self = .posts
+        default: return nil
+        }
+    }
+
+    init?(title: String) {
+        switch title {
+        case "ホーム", "Home": self = .home
+        case "動画", "Videos": self = .videos
+        case "ライブ", "Live": self = .live
+        case "ポッドキャスト", "Podcasts": self = .podcasts
+        case "再生リスト", "Playlists": self = .playlists
+        case "番組", "Shows": self = .shows
+        case "リリース", "Releases": self = .releases
+        case "投稿", "コミュニティ", "Posts", "Community": self = .posts
+        default: return nil
+        }
+    }
+
+    /// 一覧の並び替えチップを出すタブか
+    var supportsSort: Bool { self == .videos || self == .live }
+}
+
+/// 応答に実際にあったチャンネルタブと、その取得 params
+struct ChannelTabInfo: Equatable {
+    let tab: ChannelTab
+    let params: String?
 }
 
 /// チャンネル情報モデル
@@ -27,6 +94,38 @@ struct ChannelInfo {
     let bannerURL: URL?
     /// ログインアカウントで登録済みか
     var subscribed: Bool = false
+    var isVerified: Bool = false
+    var descriptionPreview: String? = nil
+    /// 概要（aboutChannelViewModel）を取得する continuation
+    var aboutContinuation: String? = nil
+    /// 応答にあったタブだけ。空なら既定の並びを使う
+    var availableTabs: [ChannelTabInfo] = []
+
+    var tabs: [ChannelTab] {
+        availableTabs.isEmpty ? [.home, .videos, .live, .playlists] : availableTabs.map(\.tab)
+    }
+
+    func params(for tab: ChannelTab) -> String? {
+        availableTabs.first(where: { $0.tab == tab })?.params ?? tab.defaultParams
+    }
+
+    /// 共有用 URL。@ で始まるハンドルがあれば @ハンドル、無ければ channel ID 形式。
+    var shareURL: URL {
+        if let handle, handle.hasPrefix("@") {
+            let bare = String(handle.dropFirst())
+            if !bare.isEmpty,
+               let encoded = bare.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               let url = URL(string: "https://www.youtube.com/@\(encoded)") {
+                return url
+            }
+        }
+        return URL(string: "https://www.youtube.com/channel/\(channelId)")!
+    }
+
+    /// 画面表示用。日本語ハンドルも読める形に戻す（コピー・共有は shareURL の符号化したもの）
+    var shareURLDisplayText: String {
+        shareURL.absoluteString.removingPercentEncoding ?? shareURL.absoluteString
+    }
 }
 
 /// チャンネルプレイリスト項目
@@ -36,6 +135,105 @@ struct ChannelPlaylistItem: Identifiable {
     let title: String
     let thumbnailURL: URL?
     let videoCount: String?
+}
+
+/// チャンネル概要の外部リンク
+struct ChannelExternalLink: Identifiable {
+    var id: String { url.absoluteString }
+    let title: String
+    let displayText: String
+    let url: URL
+    let faviconURL: URL?
+}
+
+/// チャンネル概要シートの中身
+struct ChannelAbout {
+    var description: String? = nil
+    var links: [ChannelExternalLink] = []
+    var subscriberCountText: String? = nil
+    var videoCountText: String? = nil
+    var viewCountText: String? = nil
+    var joinedDateText: String? = nil
+    var countryText: String? = nil
+    var canonicalChannelUrl: String? = nil
+}
+
+/// 並び替えチップ（応答にあるものだけ出す）
+struct ChannelSortOption: Identifiable, Equatable {
+    var id: String { continuation }
+    let title: String
+    let continuation: String
+    let selected: Bool
+}
+
+/// チャンネル投稿（コミュニティ）
+struct ChannelPostItem: Identifiable {
+    let id: String
+    let authorName: String?
+    let authorAvatarURL: URL?
+    let text: String
+    var imageURLs: [URL] = []
+    var imageURL: URL? { imageURLs.first }
+    let publishedText: String?
+    let likeCountText: String?
+}
+
+/// ホーム棚に並ぶ他チャンネル
+struct ChannelShelfChannel: Identifiable {
+    var id: String { channelId }
+    let channelId: String
+    let name: String
+    let avatarURL: URL?
+    let subscriberCount: String?
+    let videoCount: String?
+}
+
+enum ChannelShelfDestination {
+    case playlist(id: String, title: String)
+    case tab(ChannelTab)
+}
+
+/// ホームタブの棚
+struct ChannelShelf: Identifiable {
+    var id: String
+    let title: String
+    var videos: [VideoItem] = []
+    var playlists: [ChannelPlaylistItem] = []
+    var posts: [ChannelPostItem] = []
+    var channels: [ChannelShelfChannel] = []
+    var destination: ChannelShelfDestination? = nil
+
+    var isEmpty: Bool {
+        videos.isEmpty && playlists.isEmpty && posts.isEmpty && channels.isEmpty
+    }
+
+    /// 折りたたんだ状態で見せる件数を超えているか（行き先が無い棚の「もっと見る」判定）
+    var hasMoreThanPreview: Bool {
+        videos.count > 4 || playlists.count > 4 || posts.count > 3 || channels.count > 8
+    }
+
+    /// 行き先のタブがこのチャンネルに実際にあるか（再生リスト行きは常に出せる）
+    func isDestinationAvailable(in availableTabs: [ChannelTab]) -> Bool {
+        switch destination {
+        case .playlist: return true
+        case .tab(let tab): return availableTabs.contains(tab)
+        case nil: return false
+        }
+    }
+}
+
+/// チャンネルタブ 1 ページ分
+struct ChannelTabContent {
+    var videos: [VideoItem] = []
+    var playlists: [ChannelPlaylistItem] = []
+    var posts: [ChannelPostItem] = []
+    var shelves: [ChannelShelf] = []
+    var sortOptions: [ChannelSortOption] = []
+    var continuation: String? = nil
+
+    var isEmpty: Bool {
+        videos.isEmpty && playlists.isEmpty && posts.isEmpty && shelves.isEmpty
+    }
 }
 
 /// ホームフィード・検索・関連動画を取得するクライアント。
@@ -57,16 +255,20 @@ struct ContentClient {
     /// 動画を高評価・低評価する（.none で取り消す）
     var setRating: (_ videoId: String, _ rating: VideoRating) async throws -> Void
     var fetchChannel: (String) async throws -> ChannelInfo
+    /// ヘッダーとホーム棚を同じ応答からまとめて取得（開くときの往復を1回にする）
+    var fetchChannelInitial: (String) async throws -> (ChannelInfo, ChannelTabContent)
     /// チャンネルを登録する
     var subscribe: (_ channelId: String) async throws -> Void
     /// チャンネル登録を解除する
     var unsubscribe: (_ channelId: String) async throws -> Void
-    /// チャンネルタブの動画を取得（初回）
-    var fetchChannelTab: (_ channelId: String, _ tab: ChannelTab) async throws -> ([VideoItem], String?)
-    /// チャンネルタブのページネーション
-    var fetchChannelTabPage: (_ continuation: String) async throws -> ([VideoItem], String?)
-    /// チャンネルの再生リスト一覧を取得
-    var fetchChannelPlaylists: (_ channelId: String) async throws -> [ChannelPlaylistItem]
+    /// チャンネルタブの中身（動画・再生リスト・投稿・棚・並び替え）をまとめて取得
+    var fetchChannelTabContent: (_ channelId: String, _ tab: ChannelTab, _ params: String?) async throws -> ChannelTabContent
+    /// チャンネルタブの続き・並び替え結果を continuation で取得
+    var fetchChannelContinuation: (_ continuation: String) async throws -> ChannelTabContent
+    /// チャンネル内検索
+    var fetchChannelSearch: (_ channelId: String, _ query: String) async throws -> ChannelTabContent
+    /// チャンネル概要を continuation で取得
+    var fetchChannelAbout: (_ continuation: String) async throws -> ChannelAbout
     /// コメントを取得（初回は videoID、ページネーションは continuation token）
     var fetchComments: (_ videoID: String) async throws -> (comments: [CommentItem], continuation: String?)
     /// コメントの次ページを取得
@@ -88,15 +290,22 @@ extension ContentClient {
         fetchRelated: @escaping (String) async throws -> WatchNextInfo = { _ in WatchNextInfo() },
         setRating: @escaping (String, VideoRating) async throws -> Void = { _, _ in },
         fetchChannel: @escaping (String) async throws -> ChannelInfo = { id in ChannelInfo(channelId: id, name: nil, handle: nil, subscriberCount: nil, videoCount: nil, avatarURL: nil, bannerURL: nil) },
+        fetchChannelInitial: ((String) async throws -> (ChannelInfo, ChannelTabContent))? = nil,
         subscribe: @escaping (String) async throws -> Void = { _ in },
         unsubscribe: @escaping (String) async throws -> Void = { _ in },
-        fetchChannelTab: @escaping (String, ChannelTab) async throws -> ([VideoItem], String?) = { _, _ in ([], nil) },
-        fetchChannelTabPage: @escaping (String) async throws -> ([VideoItem], String?) = { _ in ([], nil) },
-        fetchChannelPlaylists: @escaping (String) async throws -> [ChannelPlaylistItem] = { _ in [] },
+        fetchChannelTabContent: @escaping (String, ChannelTab, String?) async throws -> ChannelTabContent = { _, _, _ in ChannelTabContent() },
+        fetchChannelContinuation: @escaping (String) async throws -> ChannelTabContent = { _ in ChannelTabContent() },
+        fetchChannelSearch: @escaping (String, String) async throws -> ChannelTabContent = { _, _ in ChannelTabContent() },
+        fetchChannelAbout: @escaping (String) async throws -> ChannelAbout = { _ in ChannelAbout() },
         fetchComments: @escaping (String) async throws -> (comments: [CommentItem], continuation: String?) = { _ in ([], nil) },
         fetchCommentsPage: @escaping (String) async throws -> (comments: [CommentItem], continuation: String?) = { _ in ([], nil) }
     ) -> ContentClient {
-        ContentClient(fetchHome: fetchHome, fetchHomePage: fetchHomePage, fetchHistoryVideos: fetchHistoryVideos, fetchHistoryPage: fetchHistoryPage, fetchPlaylistVideos: fetchPlaylistVideos, search: search, searchPage: searchPage, searchSuggestions: searchSuggestions, fetchRelated: fetchRelated, setRating: setRating, fetchChannel: fetchChannel, subscribe: subscribe, unsubscribe: unsubscribe, fetchChannelTab: fetchChannelTab, fetchChannelTabPage: fetchChannelTabPage, fetchChannelPlaylists: fetchChannelPlaylists, fetchComments: fetchComments, fetchCommentsPage: fetchCommentsPage)
+        ContentClient(fetchHome: fetchHome, fetchHomePage: fetchHomePage, fetchHistoryVideos: fetchHistoryVideos, fetchHistoryPage: fetchHistoryPage, fetchPlaylistVideos: fetchPlaylistVideos, search: search, searchPage: searchPage, searchSuggestions: searchSuggestions, fetchRelated: fetchRelated, setRating: setRating, fetchChannel: fetchChannel, fetchChannelInitial: fetchChannelInitial ?? { channelId in
+            let info = try await fetchChannel(channelId)
+            // ホーム取得だけ失敗してもヘッダーは出す
+            let home = (try? await fetchChannelTabContent(channelId, .home, info.params(for: .home))) ?? ChannelTabContent()
+            return (info, home)
+        }, subscribe: subscribe, unsubscribe: unsubscribe, fetchChannelTabContent: fetchChannelTabContent, fetchChannelContinuation: fetchChannelContinuation, fetchChannelSearch: fetchChannelSearch, fetchChannelAbout: fetchChannelAbout, fetchComments: fetchComments, fetchCommentsPage: fetchCommentsPage)
     }
 }
 
@@ -187,36 +396,38 @@ extension ContentClient {
                 let cookies = ""
                 return try await ContentClient.fetchChannelViaInnertube(channelId: channelId, cookies: cookies)
             },
+            fetchChannelInitial: { channelId in
+                try await ContentClient.fetchChannelInitialViaInnertube(channelId: channelId)
+            },
             subscribe: { channelId in
                 try await InnertubeRequest.performWeb(url: YouTubeConstants.subscribeURL, body: ["channelIds": [channelId]])
             },
             unsubscribe: { channelId in
                 try await InnertubeRequest.performWeb(url: YouTubeConstants.unsubscribeURL, body: ["channelIds": [channelId]])
             },
-            fetchChannelTab: { channelId, tab in
-                let cookies = ""
-                // タブに対応する params を設定
-                let params: String? = switch tab {
-                case .home: nil
-                case .videos: "EgZ2aWRlb3PyBgQKAjoA"
-                case .live: "EgdzdHJlYW1z8gYECgJ6AA%3D%3D"
-                case .playlists: "EglwbGF5bGlzdHPyBgQKAkIA"
-                }
-                return try await ContentClient.fetchChannelTabViaInnertube(
-                    channelId: channelId, params: params, cookies: cookies
+            fetchChannelTabContent: { channelId, tab, params in
+                try await ContentClient.fetchChannelTabContentViaInnertube(
+                    channelId: channelId, tab: tab, params: params ?? tab.defaultParams
                 )
             },
-            fetchChannelTabPage: { continuation in
-                let cookies = ""
-                return try await ContentClient.fetchBrowseContinuationViaInnertubeAPI(
-                    cookies: cookies, continuation: continuation
+            fetchChannelContinuation: { continuation in
+                let json = try await InnertubeRequest.fetchWeb(
+                    url: YouTubeConstants.browseURL, body: ["continuation": continuation]
                 )
+                return ContentClient.parseChannelTabContent(from: json)
             },
-            fetchChannelPlaylists: { channelId in
-                let cookies = ""
-                let params = "EglwbGF5bGlzdHPyBgQKAkIA"
-                let json = try await ContentClient.callBrowseAPI(browseId: channelId, params: params, cookies: cookies)
-                return ContentClient.parsePlaylistLockups(from: json)
+            fetchChannelSearch: { channelId, query in
+                let json = try await InnertubeRequest.fetchWeb(
+                    url: YouTubeConstants.browseURL,
+                    body: ["browseId": channelId, "params": "EgZzZWFyY2jyBgQKAloA", "query": query]
+                )
+                return ContentClient.parseChannelTabContent(from: json)
+            },
+            fetchChannelAbout: { continuation in
+                let json = try await InnertubeRequest.fetchWeb(
+                    url: YouTubeConstants.browseURL, body: ["continuation": continuation]
+                )
+                return ContentClient.parseChannelAbout(from: json)
             },
             fetchComments: { videoID in
                 let cookies = ""

@@ -16,14 +16,30 @@ import YouTubeKit
 final class ChannelViewModel {
     var channelInfo: ChannelInfo?
     var selectedTab: ChannelTab = .home
-    var tabVideos: [ChannelTab: [VideoItem]] = [:]
-    var tabContinuations: [ChannelTab: String?] = [:]
-    var playlists: [ChannelPlaylistItem] = []
+    var tabContents: [ChannelTab: ChannelTabContent] = [:]
     var isLoading = true
     var loadingTabs: Set<ChannelTab> = []
-    var isLoadingMore = false
+    var loadingMoreTabs: Set<ChannelTab> = []
+    var sortingTabs: Set<ChannelTab> = []
     var isTogglingSubscription = false
     var error: String?
+
+    var about: ChannelAbout?
+    var isLoadingAbout = false
+    var aboutError: String?
+
+    var searchContent: ChannelTabContent?
+    var isSearching = false
+    var isLoadingMoreSearch = false
+    var searchError: String?
+    var lastSearchQuery = ""
+    /// 検索ページの入力。戻って開き直しても残す
+    var searchQueryText = ""
+    /// 読み込み済みのチャンネル。詳細から戻るたびに読み直さない
+    private var loadedChannelId: String?
+
+    /// ショートだけのページが続くことがあるため、1 回の追加読み込みで試すページ数の上限
+    static let maxEmptyPagesPerLoad = 5
 
     private let contentClient: ContentClient
 
@@ -31,20 +47,53 @@ final class ChannelViewModel {
         self.contentClient = contentClient
     }
 
-    /// チャンネルヘッダー + 初期タブ（ホーム）を読み込む
+    var availableTabs: [ChannelTab] {
+        channelInfo?.tabs ?? [.home, .videos, .live, .playlists]
+    }
+
+    var tabVideos: [ChannelTab: [VideoItem]] {
+        tabContents.mapValues(\.videos)
+    }
+
+    var playlists: [ChannelPlaylistItem] {
+        tabContents[.playlists]?.playlists ?? []
+    }
+
+    /// 現在のタブの動画リスト
+    var currentVideos: [VideoItem] {
+        tabContents[selectedTab]?.videos ?? []
+    }
+
+    /// 現在のタブに次ページがあるか
+    var hasMore: Bool {
+        tabContents[selectedTab]?.continuation != nil
+    }
+
+    func hasMore(_ tab: ChannelTab) -> Bool {
+        tabContents[tab]?.continuation != nil
+    }
+
+    /// チャンネルヘッダー + 初期タブ（ホーム）を読み込む。同じ応答から両方作る。
+    /// 読み込み済みの同じチャンネルなら何もしない（詳細から戻ってもタブと位置を保つ）。
     func load(channelId: String) async {
+        guard loadedChannelId != channelId else { return }
+        // 前回の失敗が残らないように、読み直す前に消す
+        error = nil
+        isLoading = true
+        defer { isLoading = false }
         do {
-            async let infoTask = contentClient.fetchChannel(channelId)
-            async let homeTask = contentClient.fetchChannelTab(channelId, .home)
-            let info = try await infoTask
-            let (homeVideos, homeContinuation) = try await homeTask
+            let (info, home) = try await contentClient.fetchChannelInitial(channelId)
             channelInfo = info
-            tabVideos[.home] = homeVideos
-            tabContinuations[.home] = homeContinuation
+            loadedChannelId = channelId
+            selectedTab = info.tabs.contains(.home) ? .home : (info.tabs.first ?? .home)
+            if info.tabs.contains(.home) {
+                tabContents[.home] = home
+            }
         } catch {
             self.error = error.localizedDescription
+            return
         }
-        isLoading = false
+        await loadTab(selectedTab)
     }
 
     /// タブ切り替え時にコンテンツを取得
@@ -55,52 +104,151 @@ final class ChannelViewModel {
 
     /// タブの中身を、まだ持っていなければ取得する（選択は変えない）
     func loadTab(_ tab: ChannelTab) async {
-        guard let channelId = channelInfo?.channelId, !loadingTabs.contains(tab) else { return }
-
-        // 再生リストタブは専用ロジック
-        if tab == .playlists {
-            if !playlists.isEmpty { return }
-            loadingTabs.insert(tab)
-            playlists = (try? await contentClient.fetchChannelPlaylists(channelId)) ?? []
-            loadingTabs.remove(tab)
-            return
-        }
-
         // 既にデータがあればスキップ
-        if tabVideos[tab] != nil { return }
+        guard let info = channelInfo, tabContents[tab] == nil, !loadingTabs.contains(tab) else { return }
         loadingTabs.insert(tab)
+        defer { loadingTabs.remove(tab) }
         do {
-            let (videos, continuation) = try await contentClient.fetchChannelTab(channelId, tab)
-            tabVideos[tab] = videos
-            tabContinuations[tab] = continuation
+            tabContents[tab] = try await contentClient.fetchChannelTabContent(
+                info.channelId, tab, info.params(for: tab)
+            )
         } catch {
             strixLog("チャンネルタブ取得エラー: \(error.localizedDescription)")
-            tabVideos[tab] = []
+            tabContents[tab] = ChannelTabContent()
         }
-        loadingTabs.remove(tab)
     }
 
     /// 隣のタブ（offset が正なら右隣）。端の先には無い
     func adjacentTab(_ offset: Int) -> ChannelTab? {
-        let tabs = ChannelTab.allCases
+        let tabs = availableTabs
         guard let index = tabs.firstIndex(of: selectedTab), tabs.indices.contains(index + offset) else { return nil }
         return tabs[index + offset]
     }
 
     /// 現在のタブの次ページを読み込む
     func loadMore() async {
-        guard let continuation = tabContinuations[selectedTab] as? String,
-              !isLoadingMore else { return }
-        isLoadingMore = true
-        do {
-            let (newVideos, nextToken) = try await contentClient.fetchChannelTabPage(continuation)
-            tabVideos[selectedTab, default: []].append(contentsOf: newVideos)
-            tabContinuations[selectedTab] = nextToken
-        } catch {
-            strixLog("チャンネル次ページ取得エラー: \(error.localizedDescription)")
-            tabContinuations[selectedTab] = nil
+        await loadMore(tab: selectedTab)
+    }
+
+    func loadMore(tab: ChannelTab) async {
+        guard var token = tabContents[tab]?.continuation,
+              !loadingMoreTabs.contains(tab) else { return }
+        loadingMoreTabs.insert(tab)
+        defer { loadingMoreTabs.remove(tab) }
+        for _ in 0..<Self.maxEmptyPagesPerLoad {
+            do {
+                let page = try await contentClient.fetchChannelContinuation(token)
+                // 待っている間に並び替え等で一覧が入れ替わっていたら、古い続きは足さない
+                guard var content = tabContents[tab], content.continuation == token else { return }
+                let countBefore = Self.itemCount(content)
+                content.videos = Self.merged(content.videos, page.videos)
+                content.playlists = Self.mergedPlaylists(content.playlists, page.playlists)
+                content.posts = Self.mergedPosts(content.posts, page.posts)
+                content.shelves = Self.mergedShelves(content.shelves, page.shelves)
+                if !page.sortOptions.isEmpty { content.sortOptions = page.sortOptions }
+                content.continuation = page.continuation
+                tabContents[tab] = content
+                // ショートだけのページでは何も増えないので、続きがあれば次も試す
+                guard Self.itemCount(content) == countBefore, let next = page.continuation else { return }
+                token = next
+            } catch {
+                strixLog("チャンネル次ページ取得エラー: \(error.localizedDescription)")
+                if tabContents[tab]?.continuation == token {
+                    tabContents[tab]?.continuation = nil
+                }
+                return
+            }
         }
-        isLoadingMore = false
+    }
+
+    private static func itemCount(_ content: ChannelTabContent) -> Int {
+        content.videos.count + content.playlists.count + content.posts.count + content.shelves.count
+    }
+
+    /// 並び替えチップを適用する。失敗したら今の一覧を残す。
+    func sort(tab: ChannelTab, option: ChannelSortOption) async {
+        guard !sortingTabs.contains(tab), !option.selected else { return }
+        sortingTabs.insert(tab)
+        defer { sortingTabs.remove(tab) }
+        do {
+            var content = try await contentClient.fetchChannelContinuation(option.continuation)
+            if content.sortOptions.isEmpty, let old = tabContents[tab] {
+                content.sortOptions = old.sortOptions.map {
+                    ChannelSortOption(title: $0.title, continuation: $0.continuation, selected: $0.title == option.title)
+                }
+            }
+            tabContents[tab] = content
+        } catch {
+            strixLog("チャンネル並び替えエラー: \(error.localizedDescription)")
+        }
+    }
+
+    func loadAbout() async {
+        guard about == nil, !isLoadingAbout, let continuation = channelInfo?.aboutContinuation else { return }
+        // 前回の失敗が残らないように、読み直す前に消す
+        aboutError = nil
+        isLoadingAbout = true
+        defer { isLoadingAbout = false }
+        do {
+            about = try await contentClient.fetchChannelAbout(continuation)
+        } catch {
+            aboutError = error.localizedDescription
+        }
+    }
+
+    func search(query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let channelId = channelInfo?.channelId, !trimmed.isEmpty, !isSearching else { return }
+        isSearching = true
+        searchError = nil
+        lastSearchQuery = trimmed
+        defer { isSearching = false }
+        do {
+            var content = try await contentClient.fetchChannelSearch(channelId, trimmed)
+            // 先頭がショートだけのページでも、空のまま終わらず続きを試す
+            for _ in 1..<Self.maxEmptyPagesPerLoad {
+                guard content.videos.isEmpty, let token = content.continuation else { break }
+                do {
+                    let page = try await contentClient.fetchChannelContinuation(token)
+                    content.videos = Self.merged(content.videos, page.videos)
+                    content.continuation = page.continuation
+                } catch {
+                    strixLog("チャンネル検索次ページ取得エラー: \(error.localizedDescription)")
+                    content.continuation = nil
+                    break
+                }
+            }
+            searchContent = content
+        } catch {
+            searchError = error.localizedDescription
+            searchContent = ChannelTabContent()
+        }
+    }
+
+    func loadMoreSearch() async {
+        guard var token = searchContent?.continuation, !isLoadingMoreSearch else { return }
+        isLoadingMoreSearch = true
+        defer { isLoadingMoreSearch = false }
+        for _ in 0..<Self.maxEmptyPagesPerLoad {
+            do {
+                let page = try await contentClient.fetchChannelContinuation(token)
+                // 待っている間に新しい検索が始まっていたら、古い続きは足さない
+                guard var content = searchContent, content.continuation == token else { return }
+                let countBefore = content.videos.count
+                content.videos = Self.merged(content.videos, page.videos)
+                content.continuation = page.continuation
+                searchContent = content
+                // ショートだけのページでは何も増えないので、続きがあれば次も試す
+                guard content.videos.count == countBefore, let next = page.continuation else { return }
+                token = next
+            } catch {
+                strixLog("チャンネル検索次ページ取得エラー: \(error.localizedDescription)")
+                if searchContent?.continuation == token {
+                    searchContent?.continuation = nil
+                }
+                return
+            }
+        }
     }
 
     /// チャンネル登録 ↔ 解除を切り替える（楽観的更新、失敗時はロールバック）
@@ -122,17 +270,42 @@ final class ChannelViewModel {
         }
     }
 
-    /// 現在のタブの動画リスト
-    var currentVideos: [VideoItem] {
-        tabVideos[selectedTab] ?? []
+    private static func merged(_ current: [VideoItem], _ page: [VideoItem]) -> [VideoItem] {
+        var seen = Set(current.map(\.videoId))
+        return current + page.filter { seen.insert($0.videoId).inserted }
     }
 
-    /// 現在のタブに次ページがあるか
-    var hasMore: Bool {
-        if let token = tabContinuations[selectedTab] {
-            return token != nil
+    private static func mergedPlaylists(_ current: [ChannelPlaylistItem], _ page: [ChannelPlaylistItem]) -> [ChannelPlaylistItem] {
+        var seen = Set(current.map(\.playlistId))
+        return current + page.filter { seen.insert($0.playlistId).inserted }
+    }
+
+    /// 続きの棚を足す。棚の ID はページごとに 0 から数え直すため重なりうるので、
+    /// 同じ中身の棚だけを除き、ID が重なる別の棚は ID を付け替えて残す。
+    static func mergedShelves(_ current: [ChannelShelf], _ page: [ChannelShelf]) -> [ChannelShelf] {
+        func signature(_ shelf: ChannelShelf) -> String {
+            ([shelf.title] + shelf.videos.map(\.videoId)
+                + shelf.playlists.map(\.playlistId) + shelf.posts.map(\.id)
+                + shelf.channels.map(\.channelId)).joined(separator: "|")
         }
-        return false
+        var signatures = Set(current.map(signature))
+        var ids = Set(current.map(\.id))
+        var result = current
+        for var shelf in page where signatures.insert(signature(shelf)).inserted {
+            if ids.contains(shelf.id) {
+                var suffix = 2
+                while ids.contains("\(shelf.id)-\(suffix)") { suffix += 1 }
+                shelf.id = "\(shelf.id)-\(suffix)"
+            }
+            ids.insert(shelf.id)
+            result.append(shelf)
+        }
+        return result
+    }
+
+    private static func mergedPosts(_ current: [ChannelPostItem], _ page: [ChannelPostItem]) -> [ChannelPostItem] {
+        var seen = Set(current.map(\.id))
+        return current + page.filter { seen.insert($0.id).inserted }
     }
 }
 
@@ -158,7 +331,9 @@ struct ChannelView: View {
     /// 離れたタブをタップしたとき、送る間だけ隣に並べるタブ
     @State private var slideTarget: (tab: ChannelTab, direction: Int)?
     @State private var pageTicker = FrameTicker()
+    @State private var showsAbout = false
     @Environment(PlayerCoordinator.self) private var playerCoordinator
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
@@ -178,9 +353,51 @@ struct ChannelView: View {
         // 公式アプリと同じく、ヘッダーが流れたあともどのチャンネルかをナビゲーションバーで示す
         .navigationTitle(vm.channelInfo?.name ?? "")
         .navigationBarTitleDisplayMode(.inline)
-        // 上端に残したタブ列の上へ中身が透けないようにする
         .toolbarBackground(Color(.systemBackground), for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        // 背景を systemBackground に固定しているため、文字色も下の中身でなく表示モードに合わせる
+        .toolbarColorScheme(colorScheme, for: .navigationBar)
+        .toolbar {
+            if let info = vm.channelInfo {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    // シートだと動画を押したときプレイヤーが裏に出るため、検索ページへ進む
+                    NavigationLink {
+                        ChannelSearchView(vm: vm)
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .accessibilityLabel("チャンネル内検索")
+                    .accessibilityIdentifier("channel.search")
+
+                    Menu {
+                        ShareLink(item: info.shareURL) {
+                            Label("共有", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            UIPasteboard.general.url = info.shareURL
+                        } label: {
+                            Label("リンクをコピー", systemImage: "doc.on.doc")
+                        }
+                        if info.aboutContinuation != nil || info.descriptionPreview != nil {
+                            Button {
+                                showsAbout = true
+                            } label: {
+                                Label("概要", systemImage: "info.circle")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("その他の操作")
+                    .accessibilityIdentifier("channel.menu")
+                }
+            }
+        }
+        .sheet(isPresented: $showsAbout) {
+            if let info = vm.channelInfo {
+                ChannelAboutSheet(info: info, vm: vm)
+            }
+        }
         .task { await vm.load(channelId: channelId) }
     }
 
@@ -191,15 +408,17 @@ struct ChannelView: View {
             LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
                 // バナー
                 bannerSection(info: info)
-
                 // チャンネルヘッダー
-                channelHeader(info: info)
-
-                // タブ列はスクロールしても上端に残す
+                ChannelHeaderView(info: info, isToggling: vm.isTogglingSubscription) {
+                    Task { await vm.toggleSubscription() }
+                } onAbout: {
+                    showsAbout = true
+                }
                 Section {
                     // タブコンテンツ（左右の隣のタブも並べ、引いたときに続けて見せる）
                     pagedTabContent
                 } header: {
+                    // タブ列はスクロールしても上端に残す
                     tabPicker
                 }
             }
@@ -249,10 +468,12 @@ struct ChannelView: View {
                 slideTarget = nil
                 pageOffset = 0
             }
+            Task { await vm.loadTab(tab) }
         }
     }
 
     private var pagedTabContent: some View {
+        // 3 枚の真ん中を画面に合わせる
         let tabs = [neighborTab(-1), vm.selectedTab, neighborTab(1)]
         return HStack(alignment: .top, spacing: 0) {
             ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
@@ -271,7 +492,6 @@ struct ChannelView: View {
                 }
             }
         }
-        // 3 枚の真ん中を画面に合わせる
         .frame(width: pageWidth)
         .offset(x: pageOffset)
     }
@@ -282,7 +502,7 @@ struct ChannelView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    ForEach(ChannelTab.allCases, id: \.self) { tab in
+                    ForEach(vm.availableTabs, id: \.self) { tab in
                         Button {
                             tapTab(tab)
                         } label: {
@@ -295,6 +515,7 @@ struct ChannelView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("channel.tab.\(tab.rawValue)")
                         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(tabBarSpace)) }) { tabFrames[tab] = $0 }
                         .id(tab)
                     }
@@ -310,6 +531,7 @@ struct ChannelView: View {
         }
         // 下線を区切り線の上に重ねる
         .background(alignment: .bottom) { Divider() }
+        // 上端に残したタブ列の上へ中身が透けないようにする
         .background(Color(.systemBackground))
     }
 
@@ -321,7 +543,7 @@ struct ChannelView: View {
         pageTicker.finish()
         guard tab != vm.selectedTab else { return }
         Task { await vm.loadTab(tab) }
-        let tabs = ChannelTab.allCases
+        let tabs = vm.availableTabs
         guard let from = tabs.firstIndex(of: vm.selectedTab), let to = tabs.firstIndex(of: tab) else { return }
         let direction = to > from ? 1 : -1
         guard tab != vm.adjacentTab(direction) else {
@@ -372,134 +594,157 @@ struct ChannelView: View {
 
     @ViewBuilder
     private func tabContent(_ tab: ChannelTab, isCurrent: Bool) -> some View {
-        let videos = vm.tabVideos[tab] ?? []
-        if vm.loadingTabs.contains(tab) || (tab != .playlists && vm.tabVideos[tab] == nil) {
+        let content = vm.tabContents[tab]
+        if vm.loadingTabs.contains(tab) || content == nil {
             ProgressView()
                 .frame(maxWidth: .infinity)
                 .padding(.top, 40)
-        } else if tab == .playlists {
-            playlistsContent
-        } else if videos.isEmpty {
-            ContentUnavailableView(
-                "コンテンツがありません",
-                systemImage: "play.slash"
-            )
-            .padding(.top, 40)
-        } else {
-            ForEach(videos) { video in
-                if let playlistId = video.playlistId {
-                    // プレイリストはプレイリスト詳細へ
-                    NavigationLink {
-                        PlaylistDetailView(
-                            playlist: YTPlaylist(playlistId: playlistId, title: video.title)
-                        )
-                    } label: {
-                        VideoCardView(video: video, showChannelLink: false)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if let url = URL(string: "https://www.youtube.com/playlist?list=\(playlistId)") {
-                            Button {
-                                UIPasteboard.general.url = url
-                            } label: {
-                                Label("リンクをコピー", systemImage: "doc.on.doc")
-                            }
-
-                            ShareLink(item: url) {
-                                Label("共有", systemImage: "square.and.arrow.up")
-                            }
-                        }
-                    }
-                } else {
-                    VideoCardView(video: video, showChannelLink: false)
-                        .videoRowInteraction(video: video) {
-                            playerCoordinator.play(video)
-                        }
-                }
-
-                Divider()
+        } else if let content {
+            if tab.supportsSort, content.sortOptions.count > 1 {
+                sortChips(tab: tab, options: content.sortOptions)
             }
-
+            if vm.sortingTabs.contains(tab) {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            }
+            switch tab {
+            case .home:
+                homeContent(content)
+            case .playlists, .podcasts, .shows, .releases:
+                collectionsContent(content.playlists, tab: tab)
+            case .posts:
+                postsContent(content.posts)
+            case .videos, .live:
+                videosContent(content.videos, tab: tab)
+            }
             // ページネーション
-            if isCurrent, vm.hasMore || vm.isLoadingMore {
+            if isCurrent, vm.hasMore(tab) || vm.loadingMoreTabs.contains(tab) {
                 ProgressView()
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 20)
-                    .onAppear {
-                        Task { await vm.loadMore() }
-                    }
+                    .onAppear { Task { await vm.loadMore(tab: tab) } }
             }
         }
     }
 
-    // MARK: - 再生リスト一覧
-
-    @ViewBuilder
-    private var playlistsContent: some View {
-        if vm.playlists.isEmpty {
-            ContentUnavailableView(
-                "再生リストがありません",
-                systemImage: "list.and.film"
-            )
-            .padding(.top, 40)
-        } else {
-            ForEach(vm.playlists) { playlist in
-                NavigationLink {
-                    PlaylistDetailView(
-                        playlist: YTPlaylist(playlistId: playlist.playlistId, title: playlist.title)
-                    )
+    private func sortChips(tab: ChannelTab, options: [ChannelSortOption]) -> some View {
+        // 横スクロールにするとタブの横スワイプと取り合うため、横に並べるだけにする
+        HStack(spacing: 8) {
+            ForEach(options) { option in
+                Button {
+                    Task { await vm.sort(tab: tab, option: option) }
                 } label: {
-                    playlistRow(playlist: playlist)
+                    Text(option.title)
+                        .font(.subheadline)
+                        .fontWeight(option.selected ? .semibold : .regular)
+                        .foregroundStyle(option.selected ? Color(.systemBackground) : Color.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(option.selected ? Color.primary : Color(.secondarySystemBackground), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("channel.sort.\(tab.rawValue).\(option.title)")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
 
+    @ViewBuilder
+    private func homeContent(_ content: ChannelTabContent) -> some View {
+        if content.shelves.isEmpty {
+            if content.videos.isEmpty {
+                emptyContent(tab: .home)
+            } else {
+                videosContent(content.videos, tab: .home)
+            }
+        } else {
+            ForEach(content.shelves) { shelf in
+                ChannelShelfView(shelf: shelf, availableTabs: vm.availableTabs) { tab in
+                    tapTab(tab)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func videosContent(_ videos: [VideoItem], tab: ChannelTab) -> some View {
+        if videos.isEmpty {
+            emptyContent(tab: tab)
+        } else {
+            ForEach(videos) { video in
+                videoRow(video)
                 Divider()
             }
         }
     }
 
-    private func playlistRow(playlist: ChannelPlaylistItem) -> some View {
-        HStack(spacing: 12) {
-            // サムネイル
-            if let url = playlist.thumbnailURL {
-                LazyImage(url: url) { state in
-                    if let image = state.image {
-                        image.resizable().scaledToFill()
-                    } else {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color(.secondarySystemBackground))
+    @ViewBuilder
+    func videoRow(_ video: VideoItem) -> some View {
+        if let playlistId = video.playlistId {
+            NavigationLink {
+                PlaylistDetailView(playlist: YTPlaylist(playlistId: playlistId, title: video.title))
+            } label: {
+                VideoCardView(video: video, showChannelLink: false)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                if let url = URL(string: "https://www.youtube.com/playlist?list=\(playlistId)") {
+                    Button {
+                        UIPasteboard.general.url = url
+                    } label: {
+                        Label("リンクをコピー", systemImage: "doc.on.doc")
+                    }
+                    ShareLink(item: url) {
+                        Label("共有", systemImage: "square.and.arrow.up")
                     }
                 }
-                .frame(width: 160, height: 90)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(.secondarySystemBackground))
-                    .frame(width: 160, height: 90)
-                    .overlay {
-                        Image(systemName: "play.rectangle")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                    }
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playlist.title)
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                    .lineLimit(2)
-
-                if let count = playlist.videoCount {
-                    Text(count)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        } else {
+            VideoCardView(video: video, showChannelLink: false)
+                .videoRowInteraction(video: video) {
+                    playerCoordinator.play(video)
                 }
-            }
-
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private func collectionsContent(_ playlists: [ChannelPlaylistItem], tab: ChannelTab) -> some View {
+        if playlists.isEmpty {
+            emptyContent(tab: tab)
+        } else {
+            ForEach(playlists) { playlist in
+                NavigationLink {
+                    PlaylistDetailView(playlist: YTPlaylist(playlistId: playlist.playlistId, title: playlist.title))
+                } label: {
+                    ChannelPlaylistRow(playlist: playlist)
+                }
+                .buttonStyle(.plain)
+                Divider()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func postsContent(_ posts: [ChannelPostItem]) -> some View {
+        if posts.isEmpty {
+            emptyContent(tab: .posts)
+        } else {
+            ForEach(posts) { post in
+                ChannelPostView(post: post)
+                Divider()
+            }
+        }
+    }
+
+    private func emptyContent(tab: ChannelTab) -> some View {
+        ContentUnavailableView(
+            "\(tab.rawValue)がありません",
+            systemImage: "play.slash"
+        )
+        .padding(.top, 40)
     }
 
     // MARK: - バナー
@@ -507,74 +752,7 @@ struct ChannelView: View {
     @ViewBuilder
     private func bannerSection(info: ChannelInfo) -> some View {
         if let bannerURL = info.bannerURL {
-            LazyImage(url: bannerURL) { state in
-                if let image = state.image {
-                    image.resizable().scaledToFill()
-                } else {
-                    Color(.secondarySystemBackground)
-                }
-            }
-            .aspectRatio(6.2, contentMode: .fit)
-            .clipped()
+            ChannelAspectImage(url: bannerURL, aspectRatio: 6.2, cornerRadius: 0)
         }
-    }
-
-    // MARK: - チャンネルヘッダー
-
-    private func channelHeader(info: ChannelInfo) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            if let avatarURL = info.avatarURL {
-                LazyImage(url: avatarURL) { state in
-                    if let image = state.image {
-                        image.resizable().scaledToFill()
-                    } else {
-                        Circle().fill(Color(.secondarySystemBackground))
-                    }
-                }
-                .frame(width: 64, height: 64)
-                .clipShape(Circle())
-            } else {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 64))
-                    .foregroundStyle(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(info.name ?? "チャンネル")
-                    .font(.title3.bold())
-                    .lineLimit(2)
-
-                let meta = [info.handle, info.subscriberCount, info.videoCount]
-                    .compactMap { $0 }
-                if !meta.isEmpty {
-                    Text(meta.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                subscribeButton(info: info)
-                    .padding(.top, 4)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
-    private func subscribeButton(info: ChannelInfo) -> some View {
-        Button {
-            Task { await vm.toggleSubscription() }
-        } label: {
-            Text(info.subscribed ? "登録済み" : "登録")
-                .font(.subheadline.bold())
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
-                .foregroundStyle(info.subscribed ? Color.primary : Color.white)
-                .background(info.subscribed ? Color(.secondarySystemBackground) : Color.red, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(vm.isTogglingSubscription)
     }
 }

@@ -9,11 +9,11 @@ import SwiftUI
 import SwiftData
 import NukeUI
 
-/// YouTube 風の動画カード（サムネイル 16:9 + チャンネルアバター + メタ情報）
+/// YouTube 風の動画カード（サムネイル 16:9 + メタ情報。showChannelLink のときだけチャンネルアバター付き）
 /// ホームフィードで使用する。
 struct VideoCardView: View {
     let video: VideoItem
-    /// チャンネルアバター・名前のリンクを有効にするか（ChannelView 内では false にする）
+    /// チャンネルアバターと名前のリンクを出すか（false のチャンネルページ内ではアバターの枠ごと出さない）
     var showChannelLink: Bool = true
     @Environment(\.modelContext) private var modelContext
 
@@ -29,20 +29,22 @@ struct VideoCardView: View {
                     VideoProgressBar(videoID: video.videoId, modelContext: modelContext)
                 }
 
-            // メタ情報行（アバター + タイトル・チャンネル名・視聴回数）
+            // メタ情報行（タイトル・チャンネル名・視聴回数。showChannelLink のときだけ左にアバター）
             HStack(alignment: .top, spacing: 12) {
-                // チャンネルアバター（タップでチャンネルページへ）
-                if showChannelLink, let channelId = video.channelId {
-                    NavigationLink(value: ChannelDestination(channelId: channelId)) {
+                // チャンネルアバター（タップでチャンネルページへ）。出さないときは枠ごと省き、題名を左端から始める
+                if showChannelLink {
+                    if let channelId = video.channelId {
+                        NavigationLink(value: ChannelDestination(channelId: channelId)) {
+                            channelAvatar
+                                .frame(width: 36, height: 36)
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
                         channelAvatar
                             .frame(width: 36, height: 36)
                             .clipShape(Circle())
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    channelAvatar
-                        .frame(width: 36, height: 36)
-                        .clipShape(Circle())
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
