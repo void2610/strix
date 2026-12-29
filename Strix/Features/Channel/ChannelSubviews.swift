@@ -525,35 +525,35 @@ struct ChannelShelfView: View {
             if !shelf.channels.isEmpty {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4),
                           alignment: .leading, spacing: 16) {
-                        ForEach(shelf.channels) { channel in
-                            NavigationLink(value: ChannelDestination(channelId: channel.channelId)) {
-                                VStack(spacing: 6) {
-                                    if let url = channel.avatarURL {
-                                        LazyImage(url: url) { state in
-                                            if let image = state.image {
-                                                image.resizable().scaledToFill()
-                                            } else {
-                                                Circle().fill(Color(.secondarySystemBackground))
-                                            }
+                    ForEach(shelf.channels) { channel in
+                        NavigationLink(value: ChannelDestination(channelId: channel.channelId)) {
+                            VStack(spacing: 6) {
+                                if let url = channel.avatarURL {
+                                    LazyImage(url: url) { state in
+                                        if let image = state.image {
+                                            image.resizable().scaledToFill()
+                                        } else {
+                                            Circle().fill(Color(.secondarySystemBackground))
                                         }
-                                        .frame(width: 64, height: 64)
-                                        .clipShape(Circle())
                                     }
-                                    Text(channel.name)
-                                        .font(.caption)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.center)
-                                        .foregroundStyle(.primary)
-                                    if let count = channel.subscriberCount {
-                                        Text(count)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
+                                    .frame(width: 64, height: 64)
+                                    .clipShape(Circle())
+                                }
+                                Text(channel.name)
+                                    .font(.caption)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .foregroundStyle(.primary)
+                                if let count = channel.subscriberCount {
+                                    Text(count)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                             }
-                            .buttonStyle(.plain)
                         }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 16)
             }

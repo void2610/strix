@@ -268,9 +268,9 @@ struct ChannelTabContentParsingTests {
                       items: [lockup(id: "v2", title: "動画2")]),
                 shelf(title: "他のチャンネル", endpoint: [:],
                       items: [["gridChannelRenderer": [
-                        "channelId": "UCother",
-                        "title": ["simpleText": "他チャンネル"],
-                        "subscriberCountText": ["simpleText": "チャンネル登録者数 675万人"]
+                          "channelId": "UCother",
+                          "title": ["simpleText": "他チャンネル"],
+                          "subscriberCountText": ["simpleText": "チャンネル登録者数 675万人"]
                       ]]])
             ]]]]
         ]]]]]
