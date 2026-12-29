@@ -87,10 +87,18 @@ iOS 版と同じアプリターゲットを Mac Catalyst でビルドする（�
 ## TestFlight 配布（CI）
 
 - 配布は GitHub Actions の **Strix TestFlight → Run workflow → main → Upload をオン** にしたときだけ。通常の push や PR で配布しない。
-- Upload がオフの場合と、このフローを変更する PR では、署名なしの Release アーカイブと本体・ウィジェットのビルド番号だけを確認する。初回配布は Apple 側の既存ビルド番号と競合しないことも確認する。
+- Upload がオフの場合と、このフローを変更する PR では、署名なしの Release アーカイブと本体・ウィジェットの ID とビルド番号を確認する。初回配布は Apple 側の既存ビルド番号と競合しないことも確認する。
 - 配布時は GitHub ホストの一時キーチェーンで手動署名し、内部 TestFlight 専用 IPA を書き出す。App Store Connect API キーは、署名済み IPA のアップロードにだけ使う。App Store 公開や外部テスター配布は行わない。
 - CI 成功は Apple へのアップロード受理まで。App Store Connect で処理完了と内部テストグループへの追加を確認して初めて配信済み。対象グループを自動配布にしておくと、後続ビルドも処理完了後に届く。
 - App Store Connect で有料チームの `void2610.Strix` レコードと本人だけの内部テストグループを用意する。ウィジェット `void2610.Strix.StrixWidgetExtension` の署名も同じチームで行う。
+
+### 共通ワークフローと Strix の設定
+
+`.github/workflows/testflight.yml` から [共通の TestFlight ワークフロー](https://github.com/void2610/unity-coding-standards/blob/59574cda0b8537ae287d6346d0bbec04f35523fe/.github/workflows/testflight.yml) をコミット SHA 指定で呼び出す。Xcode 26 の選択、署名、アーカイブ、本体とウィジェットの検証、IPA の書き出しとアップロードは共通側で行う。更新するときは変更内容を確認し、`uses` の SHA を差し替えてから Upload をオフにして確認する。
+
+- `.github/testflight/prepare.sh` が、検証時には採番のテストを実行し、配布時には下限を考慮した番号を割り当てる。
+- `STRIX_APP_PROFILE` と `STRIX_WIDGET_PROFILE` に、本体とウィジェットのプロファイルを個別に指定する。署名なしの検証でもウィジェットの ID とビルド番号を照合する。
+- macOS では `UPLOAD=false bash .github/testflight/prepare.sh` で採番テストを実行できる。実際の証明書も API キーも不要。
 
 ### 必要な Actions secrets
 

@@ -1,5 +1,7 @@
 import datetime as dt
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import sys
@@ -52,6 +54,16 @@ class TestBuildNumber(unittest.TestCase):
             allocated = list(pool.map(issue, [self.path] * 8))
         self.assertEqual(len(set(allocated)), 8)
         self.assertEqual(max(map(number.parse, allocated)), (202612171222, 8))
+
+    def test_upload_preparation_passes_floor_to_shared_workflow(self):
+        scratch = self.path.parents[1]
+        subprocess.run(
+            ["bash", ".github/testflight/prepare.sh"], cwd=Path(__file__).resolve().parents[1],
+            env=dict(os.environ, UPLOAD="true", BUILD_NUMBER="", TESTFLIGHT_TEMP=str(scratch),
+                     TESTFLIGHT_BUILD_FLOOR="299901010000.99", XDG_STATE_HOME=str(scratch / "state")),
+            check=True,
+        )
+        self.assertEqual((scratch / "build-number").read_text().strip(), "299901010001.1")
 
     def test_bad_floor_rejected(self):
         now = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)
