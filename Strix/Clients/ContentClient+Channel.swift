@@ -11,9 +11,29 @@ import Foundation
 
 extension ContentClient {
 
+    /// Innertube /browse でチャンネルヘッダー情報を取得する。
     static func fetchChannelViaInnertube(channelId: String, cookies: String) async throws -> ChannelInfo {
         let json = try await callBrowseAPI(browseId: channelId, params: nil, cookies: cookies)
         return parseChannelInfo(from: json, channelId: channelId)
+    }
+
+    /// ヘッダーとホーム棚は同じ /browse 応答に入っているので、1回の往復で両方作る。
+    static func fetchChannelInitialViaInnertube(channelId: String) async throws -> (ChannelInfo, ChannelTabContent) {
+        let json = try await callBrowseAPI(browseId: channelId, params: nil, cookies: "")
+        return (parseChannelInfo(from: json, channelId: channelId),
+                parseChannelTabContent(from: json, tab: .home))
+    }
+
+    /// 前後の空白と見えない文字を外し、@ で始まるものだけをハンドルとして扱う。
+    static func normalizedHandle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let invisible: Set<Unicode.Scalar> = ["\u{200B}", "\u{200C}", "\u{200D}", "\u{200E}", "\u{200F}",
+                                              "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}",
+                                              "\u{2060}", "\u{FEFF}", "\u{00AD}"]
+        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter { !invisible.contains($0) }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.hasPrefix("@"), cleaned.count > 1 else { return nil }
+        return cleaned
     }
 
     static func parseChannelInfo(from json: [String: Any], channelId: String) -> ChannelInfo {
@@ -21,17 +41,18 @@ extension ContentClient {
         let c4 = header?["c4TabbedHeaderRenderer"] as? [String: Any]
         let pageHeader = header?["pageHeaderRenderer"] as? [String: Any]
         let pageHeaderContent = (pageHeader?["content"] as? [String: Any])?["pageHeaderViewModel"] as? [String: Any]
+        // ヘッダー情報をパース（c4TabbedHeaderRenderer または pageHeaderRenderer）
         let name = c4?["title"] as? String ?? extractTextFromPageHeader(pageHeaderContent, key: "title")
 
-        var handleText = ((c4?["channelHandleText"] as? [String: Any])?["runs"] as? [[String: Any]])?.joinedText
+        var handleText = normalizedHandle(((c4?["channelHandleText"] as? [String: Any])?["runs"] as? [[String: Any]])?.joinedText)
         var subscriberCount = (c4?["subscriberCountText"] as? [String: Any])?["simpleText"] as? String
         var videoCountText = ((c4?["videosCountText"] as? [String: Any])?["runs"] as? [[String: Any]])?.joinedText
         if handleText == nil || subscriberCount == nil || videoCountText == nil {
             let rows = metadataRows(pageHeaderContent)
             for row in rows {
                 for part in row {
-                    if part.hasPrefix("@"), handleText == nil {
-                        handleText = part
+                    if handleText == nil, let handle = normalizedHandle(part) {
+                        handleText = handle
                     } else if subscriberCount == nil, part.contains("登録者") || part.lowercased().contains("subscriber") {
                         subscriberCount = part
                     } else if videoCountText == nil, part.contains("本の動画") || part.lowercased().contains("videos") {
@@ -39,9 +60,6 @@ extension ContentClient {
                     }
                 }
             }
-            if handleText == nil, let first = rows.first?.first { handleText = first }
-            if subscriberCount == nil, rows.count > 1 { subscriberCount = rows[1].first }
-            if videoCountText == nil, rows.count > 1, rows[1].count > 1 { videoCountText = rows[1][1] }
         }
 
         let avatarThumbs = (c4?["avatar"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
@@ -109,11 +127,16 @@ extension ContentClient {
         return false
     }
 
+    /// /browse の応答からチャンネルの登録状態を取り出す。
+    /// pageHeaderRenderer の subscribeButtonViewModel は、押したときの切り替え先（登録側 false・解除側 true）を
+    /// 両方持つだけで、実際の状態は frameworkUpdates の subscriptionStateEntity にある。
+    /// ボタンの stateEntityStoreKey と同じキーのものを引く。旧 c4TabbedHeaderRenderer は subscribeButtonRenderer に直接持つ。
     static func extractSubscribedState(from response: [String: Any]) -> Bool? {
         let header = response["header"]
         if let key = findValue(forKey: "subscribeButtonViewModel", in: header)
             .flatMap({ ($0 as? [String: Any])?["stateEntityStoreKey"] as? String }) {
             let mutations = ((response["frameworkUpdates"] as? [String: Any])?["entityBatchUpdate"] as? [String: Any])?["mutations"] as? [[String: Any]]
+            // entityKey は URL エンコードされて届くことがあるため、戻してから比べる
             let normalized = key.removingPercentEncoding ?? key
             for mutation in mutations ?? [] {
                 guard let entityKey = mutation["entityKey"] as? String,
@@ -127,6 +150,7 @@ extension ContentClient {
         return (findValue(forKey: "subscribeButtonRenderer", in: header) as? [String: Any])?["subscribed"] as? Bool
     }
 
+    /// 入れ子の辞書・配列から、指定したキーの値を最初に見つけたものを返す
     static func findValue(forKey target: String, in any: Any?) -> Any? {
         if let dict = any as? [String: Any] {
             if let value = dict[target] { return value }
@@ -141,17 +165,13 @@ extension ContentClient {
         return nil
     }
 
-    static func fetchChannelTabViaInnertube(channelId: String, params: String?, cookies: String) async throws -> ([VideoItem], String?) {
-        let json = try await callBrowseAPI(browseId: channelId, params: params, cookies: cookies)
-        let content = parseChannelTabContent(from: json)
-        return (content.videos, content.continuation)
-    }
-
+    /// チャンネルの特定タブを取得する（params でタブを切り替え）。
     static func fetchChannelTabContentViaInnertube(channelId: String, tab: ChannelTab, params: String?) async throws -> ChannelTabContent {
         let json = try await callBrowseAPI(browseId: channelId, params: params, cookies: "")
         return parseChannelTabContent(from: json, tab: tab)
     }
 
+    /// pageHeaderViewModel からテキストを抽出するヘルパー
     static func extractTextFromPageHeader(_ pageHeader: [String: Any]?, key: String) -> String? {
         guard let ph = pageHeader else { return nil }
         if let titleVM = (ph[key] as? [String: Any])?["dynamicTextViewModel"] as? [String: Any] {
@@ -219,9 +239,11 @@ extension ContentClient {
         if tab == .home {
             content.shelves = parseShelves(from: root)
             content.videos = content.shelves.flatMap(\.videos)
-            content.continuation = nil
+            // 続きの棚があるチャンネルでは continuation が返るので捨てない
             return content
         }
+        // ホームの続き（continuation 応答）でも棚が返る
+        content.shelves = parseShelves(from: root)
         content.videos = parseChannelVideos(from: root)
         content.shorts = parseShorts(from: root)
         content.playlists = parsePlaylistLockups(from: root) + parseGridShows(from: root)
@@ -237,8 +259,30 @@ extension ContentClient {
                 guard let type = renderer["contentType"] as? String else { return true }
                 return type == "LOCKUP_CONTENT_TYPE_VIDEO"
             }
-            .compactMap { parseVideoRenderer($0) }
+            .compactMap { channelVideo(from: $0) }
             .filter { !shortIds.contains($0.videoId) && seen.insert($0.videoId).inserted }
+    }
+
+    /// チャンネルページの動画だけ、lockup の metadataRows 最終行 [視聴回数, 日時] を付ける。
+    /// 共通の parseLockupViewModel は変えない（ホームや関連動画の表示に影響するため）。
+    static func channelVideo(from renderer: [String: Any]) -> VideoItem? {
+        guard let video = parseVideoRenderer(renderer) else { return nil }
+        guard video.viewCountText == nil,
+              let lmvm = (renderer["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any],
+              let cmvm = (lmvm["metadata"] as? [String: Any])?["contentMetadataViewModel"] as? [String: Any],
+              let rows = cmvm["metadataRows"] as? [[String: Any]],
+              let parts = rows.last?["metadataParts"] as? [[String: Any]], parts.count >= 2 else { return video }
+        let texts = parts.compactMap { ($0["text"] as? [String: Any])?["content"] as? String }
+        guard texts.count >= 2 else { return video }
+        // 最終行が視聴回数・日時で、チャンネル名として拾われている場合は名前を外す
+        let channelName = (texts[0] == video.channelName && video.channelId == nil) ? nil : video.channelName
+        guard texts[0] != channelName else { return video }
+        return VideoItem(videoId: video.videoId, title: video.title, channelId: video.channelId,
+                         channelName: channelName, thumbnailURL: video.thumbnailURL,
+                         channelAvatarURL: video.channelAvatarURL,
+                         viewCountText: texts[0], timePostedText: texts[1],
+                         playlistId: video.playlistId, feedbackTokens: video.feedbackTokens,
+                         setVideoId: video.setVideoId)
     }
 
     static func parseSortOptions(from root: Any) -> [ChannelSortOption] {
@@ -285,13 +329,20 @@ extension ContentClient {
                 let thumbs = (post["authorThumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
                 let contentRuns = (post["contentText"] as? [String: Any])?["runs"] as? [[String: Any]]
                 let attachment = post["backstageAttachment"] as? [String: Any]
-                var image: URL?
-                if let img = (attachment?["backstageImageRenderer"] as? [String: Any])?["image"] as? [String: Any],
-                   let imgThumbs = img["thumbnails"] as? [[String: Any]] {
-                    image = imageURL(from: imgThumbs.last?["url"] as? String)
+                var images: [URL] = []
+                if let multi = attachment?["postMultiImageRenderer"] as? [String: Any] {
+                    // 複数画像: images の各 backstageImageRenderer を全部取る
+                    for entry in multi["images"] as? [[String: Any]] ?? [] {
+                        let renderer = entry["backstageImageRenderer"] as? [String: Any] ?? entry
+                        let thumbs = (renderer["image"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
+                        if let url = imageURL(from: thumbs?.last?["url"] as? String) { images.append(url) }
+                    }
+                } else if let img = (attachment?["backstageImageRenderer"] as? [String: Any])?["image"] as? [String: Any],
+                          let imgThumbs = img["thumbnails"] as? [[String: Any]] {
+                    if let url = imageURL(from: imgThumbs.last?["url"] as? String) { images = [url] }
                 } else if let video = attachment?["videoRenderer"] as? [String: Any],
                           let videoThumbs = (video["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]] {
-                    image = imageURL(from: videoThumbs.last?["url"] as? String)
+                    if let url = imageURL(from: videoThumbs.last?["url"] as? String) { images = [url] }
                 }
                 let publishedRuns = (post["publishedTimeText"] as? [String: Any])?["runs"] as? [[String: Any]]
                 items.append(ChannelPostItem(
@@ -299,7 +350,7 @@ extension ContentClient {
                     authorName: authorRuns?.first?["text"] as? String,
                     authorAvatarURL: imageURL(from: thumbs?.last?["url"] as? String),
                     text: contentRuns?.joinedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                    imageURL: image,
+                    imageURLs: images,
                     publishedText: publishedRuns?.joinedText,
                     likeCountText: (post["voteCount"] as? [String: Any])?["simpleText"] as? String
                 ))
@@ -329,6 +380,7 @@ extension ContentClient {
         return items
     }
 
+    /// JSON ツリーから lockupViewModel (PLAYLIST/ALBUM/PODCAST) をパースしてプレイリスト一覧を返す。
     static func parsePlaylistLockups(from json: Any) -> [ChannelPlaylistItem] {
         var items: [ChannelPlaylistItem] = []
         findLockups(in: json, items: &items)
@@ -346,7 +398,9 @@ extension ContentClient {
                 let ci = lvm["contentImage"] as? [String: Any]
                 let ctvm = ci?["collectionThumbnailViewModel"] as? [String: Any] ?? ci?["thumbnailViewModel"] as? [String: Any]
                 let primaryThumb = (ctvm?["primaryThumbnail"] as? [String: Any])?["thumbnailViewModel"] as? [String: Any] ?? ctvm
+                // サムネイル: collectionThumbnailViewModel.primaryThumbnail.thumbnailViewModel.image.sources
                 let thumbSrcs = (primaryThumb?["image"] as? [String: Any])?["sources"] as? [[String: Any]]
+                // 動画数: overlays 内の thumbnailBadgeViewModel.text
                 var videoCount: String?
                 for overlay in primaryThumb?["overlays"] as? [[String: Any]] ?? [] {
                     if let badge = overlay["thumbnailOverlayBadgeViewModel"] as? [String: Any],

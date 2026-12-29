@@ -33,6 +33,10 @@ final class ChannelViewModel {
     var isLoadingMoreSearch = false
     var searchError: String?
     var lastSearchQuery = ""
+    /// 検索ページの入力。戻って開き直しても残す
+    var searchQueryText = ""
+    /// 読み込み済みのチャンネル。詳細から戻るたびに読み直さない
+    private var loadedChannelId: String?
 
     private let contentClient: ContentClient
 
@@ -52,10 +56,12 @@ final class ChannelViewModel {
         tabContents[.playlists]?.playlists ?? []
     }
 
+    /// 現在のタブの動画リスト
     var currentVideos: [VideoItem] {
         tabContents[selectedTab]?.videos ?? []
     }
 
+    /// 現在のタブに次ページがあるか
     var hasMore: Bool {
         tabContents[selectedTab]?.continuation != nil
     }
@@ -64,14 +70,20 @@ final class ChannelViewModel {
         tabContents[tab]?.continuation != nil
     }
 
-    /// チャンネルヘッダー + 初期タブを読み込む。タブ取得だけ失敗してもヘッダーは出す。
+    /// チャンネルヘッダー + 初期タブ（ホーム）を読み込む。同じ応答から両方作る。
+    /// 読み込み済みの同じチャンネルなら何もしない（詳細から戻ってもタブと位置を保つ）。
     func load(channelId: String) async {
+        guard loadedChannelId != channelId else { return }
         isLoading = true
         defer { isLoading = false }
         do {
-            let info = try await contentClient.fetchChannel(channelId)
+            let (info, home) = try await contentClient.fetchChannelInitial(channelId)
             channelInfo = info
+            loadedChannelId = channelId
             selectedTab = info.tabs.contains(.home) ? .home : (info.tabs.first ?? .home)
+            if info.tabs.contains(.home) {
+                tabContents[.home] = home
+            }
         } catch {
             self.error = error.localizedDescription
             return
@@ -79,6 +91,7 @@ final class ChannelViewModel {
         await loadTab(selectedTab)
     }
 
+    /// タブ切り替え時にコンテンツを取得
     func selectTab(_ tab: ChannelTab) async {
         selectedTab = tab
         await loadTab(tab)
@@ -86,6 +99,7 @@ final class ChannelViewModel {
 
     /// タブの中身を、まだ持っていなければ取得する（選択は変えない）
     func loadTab(_ tab: ChannelTab) async {
+        // 既にデータがあればスキップ
         guard let info = channelInfo, tabContents[tab] == nil, !loadingTabs.contains(tab) else { return }
         loadingTabs.insert(tab)
         defer { loadingTabs.remove(tab) }
@@ -99,6 +113,7 @@ final class ChannelViewModel {
         }
     }
 
+    /// 隣のタブ（offset が正なら右隣）。端の先には無い
     func adjacentTab(_ offset: Int) -> ChannelTab? {
         let tabs = availableTabs
         guard let index = tabs.firstIndex(of: selectedTab), tabs.indices.contains(index + offset) else { return nil }
@@ -117,17 +132,21 @@ final class ChannelViewModel {
         defer { loadingMoreTabs.remove(tab) }
         do {
             let page = try await contentClient.fetchChannelContinuation(continuation)
-            guard var content = tabContents[tab] else { return }
+            // 待っている間に並び替え等で一覧が入れ替わっていたら、古い続きは足さない
+            guard var content = tabContents[tab], content.continuation == continuation else { return }
             content.videos = Self.merged(content.videos, page.videos)
             content.shorts = Self.merged(content.shorts, page.shorts)
             content.playlists = Self.mergedPlaylists(content.playlists, page.playlists)
             content.posts = Self.mergedPosts(content.posts, page.posts)
+            content.shelves = Self.mergedShelves(content.shelves, page.shelves)
             if !page.sortOptions.isEmpty { content.sortOptions = page.sortOptions }
             content.continuation = page.continuation
             tabContents[tab] = content
         } catch {
             strixLog("チャンネル次ページ取得エラー: \(error.localizedDescription)")
-            tabContents[tab]?.continuation = nil
+            if tabContents[tab]?.continuation == continuation {
+                tabContents[tab]?.continuation = nil
+            }
         }
     }
 
@@ -151,6 +170,8 @@ final class ChannelViewModel {
 
     func loadAbout() async {
         guard about == nil, !isLoadingAbout, let continuation = channelInfo?.aboutContinuation else { return }
+        // 前回の失敗が残らないように、読み直す前に消す
+        aboutError = nil
         isLoadingAbout = true
         defer { isLoadingAbout = false }
         do {
@@ -181,17 +202,21 @@ final class ChannelViewModel {
         defer { isLoadingMoreSearch = false }
         do {
             let page = try await contentClient.fetchChannelContinuation(continuation)
-            guard var content = searchContent else { return }
+            // 待っている間に新しい検索が始まっていたら、古い続きは足さない
+            guard var content = searchContent, content.continuation == continuation else { return }
             content.videos = Self.merged(content.videos, page.videos)
             content.shorts = Self.merged(content.shorts, page.shorts)
             content.continuation = page.continuation
             searchContent = content
         } catch {
             strixLog("チャンネル検索次ページ取得エラー: \(error.localizedDescription)")
-            searchContent?.continuation = nil
+            if searchContent?.continuation == continuation {
+                searchContent?.continuation = nil
+            }
         }
     }
 
+    /// チャンネル登録 ↔ 解除を切り替える（楽観的更新、失敗時はロールバック）
     func toggleSubscription() async {
         guard let info = channelInfo, !isTogglingSubscription else { return }
         isTogglingSubscription = true
@@ -220,6 +245,11 @@ final class ChannelViewModel {
         return current + page.filter { seen.insert($0.playlistId).inserted }
     }
 
+    private static func mergedShelves(_ current: [ChannelShelf], _ page: [ChannelShelf]) -> [ChannelShelf] {
+        var seen = Set(current.map(\.id))
+        return current + page.filter { seen.insert($0.id).inserted }
+    }
+
     private static func mergedPosts(_ current: [ChannelPostItem], _ page: [ChannelPostItem]) -> [ChannelPostItem] {
         var seen = Set(current.map(\.id))
         return current + page.filter { seen.insert($0.id).inserted }
@@ -238,14 +268,17 @@ struct ChannelView: View {
     let channelId: String
 
     @State private var vm = ChannelViewModel()
+    /// タブの中身を指に合わせて横にずらす量
     @State private var pageOffset: CGFloat = 0
     @State private var pageWidth: CGFloat = 0
+    /// 選択中のタブの中身の高さ（隣のタブはこの高さで切り、スクロール量を変えない）
     @State private var currentPageHeight: CGFloat = 0
+    /// タブ列の中での各タブの位置（下線の位置合わせに使う）
     @State private var tabFrames: [ChannelTab: CGRect] = [:]
+    /// 離れたタブをタップしたとき、送る間だけ隣に並べるタブ
     @State private var slideTarget: (tab: ChannelTab, direction: Int)?
     @State private var pageTicker = FrameTicker()
     @State private var showsAbout = false
-    @State private var showsSearch = false
     @Environment(PlayerCoordinator.self) private var playerCoordinator
 
     var body: some View {
@@ -263,6 +296,7 @@ struct ChannelView: View {
                 channelContent(info: info)
             }
         }
+        // 公式アプリと同じく、ヘッダーが流れたあともどのチャンネルかをナビゲーションバーで示す
         .navigationTitle(vm.channelInfo?.name ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(Color(.systemBackground), for: .navigationBar)
@@ -270,8 +304,9 @@ struct ChannelView: View {
         .toolbar {
             if let info = vm.channelInfo {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showsSearch = true
+                    // シートだと動画を押したときプレイヤーが裏に出るため、検索ページへ進む
+                    NavigationLink {
+                        ChannelSearchView(vm: vm)
                     } label: {
                         Image(systemName: "magnifyingglass")
                     }
@@ -307,24 +342,27 @@ struct ChannelView: View {
                 ChannelAboutSheet(info: info, vm: vm)
             }
         }
-        .sheet(isPresented: $showsSearch) {
-            ChannelSearchSheet(vm: vm)
-        }
         .task { await vm.load(channelId: channelId) }
     }
+
+    // MARK: - チャンネルコンテンツ
 
     private func channelContent(info: ChannelInfo) -> some View {
         ScrollView {
             LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                // バナー
                 bannerSection(info: info)
+                // チャンネルヘッダー
                 ChannelHeaderView(info: info, isToggling: vm.isTogglingSubscription) {
                     Task { await vm.toggleSubscription() }
                 } onAbout: {
                     showsAbout = true
                 }
                 Section {
+                    // タブコンテンツ（左右の隣のタブも並べ、引いたときに続けて見せる）
                     pagedTabContent
                 } header: {
+                    // タブ列はスクロールしても上端に残す
                     tabPicker
                 }
             }
@@ -341,6 +379,7 @@ struct ChannelView: View {
                     }
                     var t = Transaction()
                     t.disablesAnimations = true
+                    // 隣のタブが無い向きには重く動かして、端であることを伝える
                     let hasNext = vm.adjacentTab(translation < 0 ? 1 : -1) != nil
                     withTransaction(t) { pageOffset = hasNext ? translation : translation / 3 }
                 },
@@ -357,6 +396,7 @@ struct ChannelView: View {
         )
     }
 
+    /// 並べてある隣のタブまで送り、送り終えたら選択を移して位置を戻す（見た目は変わらない）
     private func switchPage(to tab: ChannelTab, direction: CGFloat) {
         let start = pageOffset
         let end = -direction * pageWidth
@@ -377,6 +417,7 @@ struct ChannelView: View {
     }
 
     private var pagedTabContent: some View {
+        // 3 枚の真ん中を画面に合わせる
         let tabs = [neighborTab(-1), vm.selectedTab, neighborTab(1)]
         return HStack(alignment: .top, spacing: 0) {
             ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
@@ -427,17 +468,22 @@ struct ChannelView: View {
                 .coordinateSpace(.named(tabBarSpace))
                 .overlay(alignment: .bottomLeading) { tabIndicator }
             }
+            // スワイプで画面外のタブへ移ったときも選択中のタブを見せる
             .onChange(of: vm.selectedTab) { _, tab in
                 withAnimation { proxy.scrollTo(tab, anchor: .center) }
             }
         }
+        // 下線を区切り線の上に重ねる
         .background(alignment: .bottom) { Divider() }
+        // 上端に残したタブ列の上へ中身が透けないようにする
         .background(Color(.systemBackground))
     }
 
     private let tabBarSpace = "channelTabBar"
 
+    /// 払ったときと同じく横に送る。離れたタブは送る間だけ隣に並べる
     private func tapTab(_ tab: ChannelTab) {
+        // 送っている途中なら、その送りを終えてから次へ送る
         pageTicker.finish()
         guard tab != vm.selectedTab else { return }
         Task { await vm.loadTab(tab) }
@@ -454,21 +500,25 @@ struct ChannelView: View {
         switchPage(to: tab, direction: CGFloat(direction))
     }
 
+    /// 中身の隣に並べるタブ。離れたタブへ送る間はそのタブを隣に置く
     private func neighborTab(_ direction: Int) -> ChannelTab? {
         if let slideTarget, slideTarget.direction == direction { return slideTarget.tab }
         return vm.adjacentTab(direction)
     }
 
+    /// 引いている量の割合（左へ引くと正）
     private var pageProgress: CGFloat {
         guard pageWidth > 0 else { return 0 }
         return -pageOffset / pageWidth
     }
 
+    /// 下線が半分以上かかっているタブを、文字の強調にも使う
     private var highlightedTab: ChannelTab {
         guard abs(pageProgress) >= 0.5, let next = neighborTab(pageProgress > 0 ? 1 : -1) else { return vm.selectedTab }
         return next
     }
 
+    /// 選択中のタブの下線。引いている間は隣のタブへ指に合わせて移る
     @ViewBuilder
     private var tabIndicator: some View {
         if let from = tabFrames[vm.selectedTab] {
@@ -476,6 +526,7 @@ struct ChannelView: View {
             let t = min(abs(pageProgress), 1)
             let x = from.minX + (to.minX - from.minX) * t
             let width = from.width + (to.width - from.width) * t
+            // 公式アプリと同じく、角のない線をタブの幅いっぱいに引く
             Rectangle()
                 .fill(Color.primary)
                 .frame(width: max(0, width), height: 2)
@@ -511,8 +562,9 @@ struct ChannelView: View {
             case .posts:
                 postsContent(content.posts)
             case .videos, .live:
-                videosContent(content.videos)
+                videosContent(content.videos, tab: tab)
             }
+            // ページネーション
             if isCurrent, vm.hasMore(tab) || vm.loadingMoreTabs.contains(tab) {
                 ProgressView()
                     .frame(maxWidth: .infinity)
@@ -552,11 +604,11 @@ struct ChannelView: View {
             if content.videos.isEmpty {
                 emptyContent(tab: .home)
             } else {
-                videosContent(content.videos)
+                videosContent(content.videos, tab: .home)
             }
         } else {
             ForEach(content.shelves) { shelf in
-                ChannelShelfView(shelf: shelf) { tab in
+                ChannelShelfView(shelf: shelf, availableTabs: vm.availableTabs) { tab in
                     tapTab(tab)
                 }
             }
@@ -564,9 +616,9 @@ struct ChannelView: View {
     }
 
     @ViewBuilder
-    private func videosContent(_ videos: [VideoItem]) -> some View {
+    private func videosContent(_ videos: [VideoItem], tab: ChannelTab) -> some View {
         if videos.isEmpty {
-            emptyContent(tab: vm.selectedTab)
+            emptyContent(tab: tab)
         } else {
             ForEach(videos) { video in
                 videoRow(video)
@@ -649,6 +701,8 @@ struct ChannelView: View {
         )
         .padding(.top, 40)
     }
+
+    // MARK: - バナー
 
     @ViewBuilder
     private func bannerSection(info: ChannelInfo) -> some View {

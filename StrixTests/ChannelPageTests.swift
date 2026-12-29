@@ -17,7 +17,7 @@ struct ChannelShareURLTests {
 
     @Test func handleURL() {
         #expect(info(handle: "@HikakinTV").shareURL.absoluteString == "https://www.youtube.com/@HikakinTV")
-        #expect(info(handle: "HikakinTV").shareURL.absoluteString == "https://www.youtube.com/@HikakinTV")
+        #expect(info(handle: "HikakinTV").shareURL.absoluteString == "https://www.youtube.com/channel/UC123")
     }
 
     @Test func channelIdURLWhenNoHandle() {
@@ -396,5 +396,246 @@ struct ChannelPageViewModelTests {
         await vm.loadAbout()
         #expect(vm.about?.description == "説明")
         #expect(calls == 1)
+    }
+}
+
+// MARK: - 差し戻し対応（F1・F2・F4・F6・F8・F11）
+
+@MainActor
+struct ChannelPageFixTests {
+    private func info() -> ChannelInfo {
+        ChannelInfo(channelId: "UC123", name: "テスト", handle: "@test", subscriberCount: nil,
+                    videoCount: nil, avatarURL: nil, bannerURL: nil,
+                    aboutContinuation: "about-token",
+                    availableTabs: [ChannelTabInfo(tab: .home, params: nil),
+                                    ChannelTabInfo(tab: .videos, params: nil)])
+    }
+
+    /// F1: 読み込み済みの同じチャンネルは読み直さず、選択タブも戻さない
+    @Test func reloadSameChannelDoesNothing() async {
+        var calls = 0
+        let client = ContentClient.mock(
+            fetchChannel: { _ in calls += 1; return self.info() },
+            fetchChannelTabContent: { _, _, _ in ChannelTabContent() }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        await vm.selectTab(.videos)
+        await vm.load(channelId: "UC123")
+        #expect(calls == 1)
+        #expect(vm.selectedTab == .videos)
+        #expect(!vm.isLoading)
+    }
+
+    /// F2: @ で始まらない文字列や見えない文字付きをハンドルにしない
+    @Test func handleNormalization() {
+        #expect(ContentClient.normalizedHandle("@test") == "@test")
+        #expect(ContentClient.normalizedHandle("  @test\u{200E} ") == "@test")
+        #expect(ContentClient.normalizedHandle("\u{200E}@テスト") == "@テスト")
+        #expect(ContentClient.normalizedHandle("テスト") == nil)
+        #expect(ContentClient.normalizedHandle("@") == nil)
+        #expect(ContentClient.normalizedHandle(nil) == nil)
+        let noHandle = ChannelInfo(channelId: "UC123", name: nil, handle: "テスト",
+                                   subscriberCount: nil, videoCount: nil, avatarURL: nil, bannerURL: nil)
+        #expect(noHandle.shareURL.absoluteString == "https://www.youtube.com/channel/UC123")
+        // metadata の先頭が @ でなければハンドルにせず、行位置でも登録者数・動画数を埋めない
+        let json: [String: Any] = ["header": ["pageHeaderRenderer": ["content": ["pageHeaderViewModel": [
+            "metadata": ["contentMetadataViewModel": ["metadataRows": [
+                ["metadataParts": [["text": ["content": "チャンネル名"]]]],
+                ["metadataParts": [["text": ["content": "何か"]], ["text": ["content": "別の何か"]]]]
+            ]]]
+        ]]]]]
+        let parsed = ContentClient.parseChannelInfo(from: json, channelId: "UC123")
+        #expect(parsed.handle == nil)
+        #expect(parsed.subscriberCount == nil)
+        #expect(parsed.videoCount == nil)
+        #expect(parsed.shareURL.absoluteString == "https://www.youtube.com/channel/UC123")
+    }
+
+    /// F4: 続きの読み込み中に並び替えたら、古い続きは新しい一覧に混ざらない
+    @Test func staleContinuationIsNotAppended() async {
+        let gate = AsyncGate()
+        let options = [
+            ChannelSortOption(title: "新しい順", continuation: "sort-new", selected: true),
+            ChannelSortOption(title: "人気の動画", continuation: "sort-popular", selected: false)
+        ]
+        let client = ContentClient.mock(
+            fetchChannel: { _ in self.info() },
+            fetchChannelTabContent: { _, tab, _ in
+                tab == .videos
+                    ? ChannelTabContent(videos: [VideoItem(videoId: "new1", title: "新しい")],
+                                        sortOptions: options, continuation: "new-page2")
+                    : ChannelTabContent()
+            },
+            fetchChannelContinuation: { token in
+                if token == "new-page2" {
+                    await gate.wait()
+                    return ChannelTabContent(videos: [VideoItem(videoId: "stale", title: "古い続き")])
+                }
+                return ChannelTabContent(
+                    videos: [VideoItem(videoId: "pop1", title: "人気")],
+                    sortOptions: options.map { ChannelSortOption(title: $0.title, continuation: $0.continuation, selected: $0.title == "人気の動画") },
+                    continuation: "pop-page2"
+                )
+            }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        await vm.selectTab(.videos)
+        let loadMore = Task { await vm.loadMore(tab: .videos) }
+        await gate.waitUntilEntered()
+        await vm.sort(tab: .videos, option: options[1])
+        await gate.open()
+        await loadMore.value
+        #expect(vm.tabContents[.videos]?.videos.map(\.videoId) == ["pop1"])
+        #expect(vm.tabContents[.videos]?.continuation == "pop-page2")
+    }
+
+    /// F4: 続きの読み込み中に新しい検索をしたら、古い続きは混ざらない
+    @Test func staleSearchContinuationIsNotAppended() async {
+        let gate = AsyncGate()
+        let client = ContentClient.mock(
+            fetchChannel: { _ in self.info() },
+            fetchChannelTabContent: { _, _, _ in ChannelTabContent() },
+            fetchChannelContinuation: { _ in
+                await gate.wait()
+                return ChannelTabContent(videos: [VideoItem(videoId: "stale", title: "古い続き")])
+            },
+            fetchChannelSearch: { _, query in
+                ChannelTabContent(videos: [VideoItem(videoId: query, title: query)], continuation: "page-\(query)")
+            }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        await vm.search(query: "a")
+        let loadMore = Task { await vm.loadMoreSearch() }
+        await gate.waitUntilEntered()
+        await vm.search(query: "b")
+        await gate.open()
+        await loadMore.value
+        #expect(vm.searchContent?.videos.map(\.videoId) == ["b"])
+    }
+
+    /// F6: 行き先の無い棚・実在しないタブ行きの判定
+    @Test func shelfExpandAndDestinationAvailability() {
+        let videos = (0..<5).map { VideoItem(videoId: "v\($0)", title: "動画\($0)") }
+        let noDestination = ChannelShelf(id: "s1", title: "おすすめ", videos: videos)
+        #expect(noDestination.hasMoreThanPreview)
+        #expect(!noDestination.isDestinationAvailable(in: [.home, .videos]))
+        let tabDestination = ChannelShelf(id: "s2", title: "ショート", videos: videos, destination: .tab(.shorts))
+        #expect(!tabDestination.isDestinationAvailable(in: [.home, .videos]))
+        #expect(tabDestination.isDestinationAvailable(in: [.home, .shorts]))
+        let playlistDestination = ChannelShelf(id: "s3", title: "再生リスト", videos: videos,
+                                               destination: .playlist(id: "PL1", title: "再生リスト"))
+        #expect(playlistDestination.isDestinationAvailable(in: [.home]))
+        #expect(!ChannelShelf(id: "s4", title: "少し", videos: Array(videos.prefix(4))).hasMoreThanPreview)
+    }
+
+    /// F8: 共通の lockup 解析には視聴回数を付けず、チャンネルページの解析だけで付ける
+    @Test func viewCountOnlyOnChannelPage() {
+        let lockup: [String: Any] = [
+            "contentId": "v1",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": ["lockupMetadataViewModel": [
+                "title": ["content": "動画1"],
+                "metadata": ["contentMetadataViewModel": ["metadataRows": [
+                    ["metadataParts": [["text": ["content": "26万回視聴"]], ["text": ["content": "4 時間前"]]]]
+                ]]]
+            ]]
+        ]
+        #expect(ContentClient.parseLockupViewModel(lockup)?.viewCountText == nil)
+        let json: [String: Any] = ["contents": [["richItemRenderer": ["content": ["lockupViewModel": lockup]]]]]
+        let content = ContentClient.parseChannelTabContent(from: json, tab: .videos)
+        #expect(content.videos.first?.viewCountText == "26万回視聴")
+        #expect(content.videos.first?.timePostedText == "4 時間前")
+    }
+
+    /// F11: 概要の読み直しで前のエラーが消える
+    @Test func aboutErrorClearedOnRetry() async {
+        var calls = 0
+        let client = ContentClient.mock(
+            fetchChannel: { _ in self.info() },
+            fetchChannelTabContent: { _, _, _ in ChannelTabContent() },
+            fetchChannelAbout: { _ in
+                calls += 1
+                if calls == 1 { throw URLError(.notConnectedToInternet) }
+                return ChannelAbout(description: "説明")
+            }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        await vm.loadAbout()
+        #expect(vm.aboutError != nil)
+        await vm.loadAbout()
+        #expect(vm.aboutError == nil)
+        #expect(vm.about?.description == "説明")
+    }
+
+    /// ホームの continuation を捨てず、続きの棚を足す
+    @Test func homeContinuationAppendsShelves() async {
+        let client = ContentClient.mock(
+            fetchChannel: { _ in self.info() },
+            fetchChannelTabContent: { _, _, _ in
+                ChannelTabContent(shelves: [ChannelShelf(id: "s1", title: "棚1",
+                                                         videos: [VideoItem(videoId: "v1", title: "動画1")])],
+                                  continuation: "home-page2")
+            },
+            fetchChannelContinuation: { _ in
+                ChannelTabContent(shelves: [ChannelShelf(id: "s2", title: "棚2",
+                                                         videos: [VideoItem(videoId: "v2", title: "動画2")])])
+            }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        #expect(vm.hasMore(.home))
+        await vm.loadMore(tab: .home)
+        #expect(vm.tabContents[.home]?.shelves.map(\.id) == ["s1", "s2"])
+        #expect(!vm.hasMore(.home))
+    }
+
+    /// 投稿の複数画像を全部取る
+    @Test func postMultiImage() {
+        func image(_ url: String) -> [String: Any] {
+            ["backstageImageRenderer": ["image": ["thumbnails": [["url": url]]]]]
+        }
+        let json: [String: Any] = ["contents": [[
+            "backstagePostRenderer": [
+                "postId": "p1",
+                "contentText": ["runs": [["text": "本文"]]],
+                "backstageAttachment": ["postMultiImageRenderer": ["images": [
+                    image("https://example.com/1.jpg"), image("https://example.com/2.jpg")
+                ]]]
+            ]
+        ]]]
+        let content = ContentClient.parseChannelTabContent(from: json, tab: .posts)
+        #expect(content.posts.first?.imageURLs.count == 2)
+        #expect(content.posts.first?.imageURL?.absoluteString == "https://example.com/1.jpg")
+    }
+}
+
+/// 続きの読み込みを途中で止めておくための門
+actor AsyncGate {
+    private var entered = false
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        entered = true
+        enteredWaiters.forEach { $0.resume() }
+        enteredWaiters = []
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func open() {
+        opened = true
+        waiters.forEach { $0.resume() }
+        waiters = []
     }
 }

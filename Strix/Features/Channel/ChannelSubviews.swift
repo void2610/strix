@@ -50,13 +50,19 @@ struct ChannelHeaderView: View {
 
             if let preview = info.descriptionPreview {
                 Button(action: onAbout) {
-                    Text("\(preview) …さらに表示")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                    // 説明と「さらに表示」を分け、長い説明でも「さらに表示」が見えるようにする
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(preview)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                        Text("…さらに表示")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.primary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("channel.descriptionPreview")
@@ -166,7 +172,7 @@ struct ChannelAboutSheet: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("チャンネル URL")
-                            Text(info.shareURL.absoluteString)
+                            Text(info.shareURLDisplayText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -226,64 +232,77 @@ struct ChannelAboutSheet: View {
 
 // MARK: - チャンネル内検索
 
-struct ChannelSearchSheet: View {
-    let vm: ChannelViewModel
-    @State private var query = ""
-    @Environment(\.dismiss) private var dismiss
+/// チャンネル内検索ページ。シートではなくナビゲーションで進み、結果と検索語は vm に残す。
+struct ChannelSearchView: View {
+    @Bindable var vm: ChannelViewModel
     @Environment(PlayerCoordinator.self) private var playerCoordinator
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if vm.isSearching {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let error = vm.searchError {
-                    ContentUnavailableView("検索に失敗しました", systemImage: "wifi.exclamationmark", description: Text(error))
-                } else if let content = vm.searchContent {
-                    if content.videos.isEmpty && content.shorts.isEmpty {
-                        ContentUnavailableView.search(text: vm.lastSearchQuery)
-                    } else {
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                ForEach(content.videos) { video in
-                                    VideoCardView(video: video, showChannelLink: false)
-                                        .videoRowInteraction(video: video) {
-                                            playerCoordinator.play(video)
-                                        }
-                                    Divider()
-                                }
-                                if !content.shorts.isEmpty {
-                                    ChannelShortsGrid(shorts: content.shorts)
-                                }
-                                if content.continuation != nil || vm.isLoadingMoreSearch {
-                                    ProgressView()
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 20)
-                                        .onAppear { Task { await vm.loadMoreSearch() } }
-                                }
+        Group {
+            if vm.isSearching {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = vm.searchError {
+                ContentUnavailableView("検索に失敗しました", systemImage: "wifi.exclamationmark", description: Text(error))
+            } else if let content = vm.searchContent {
+                if content.videos.isEmpty && content.shorts.isEmpty {
+                    ContentUnavailableView.search(text: vm.lastSearchQuery)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(content.videos) { video in
+                                VideoCardView(video: video, showChannelLink: false)
+                                    .videoRowInteraction(video: video) {
+                                        playerCoordinator.play(video)
+                                    }
+                                Divider()
+                            }
+                            if !content.shorts.isEmpty {
+                                ChannelShortsGrid(shorts: content.shorts)
+                            }
+                            if content.continuation != nil || vm.isLoadingMoreSearch {
+                                ProgressView()
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 20)
+                                    .onAppear { Task { await vm.loadMoreSearch() } }
                             }
                         }
                     }
-                } else {
-                    ContentUnavailableView(
-                        "チャンネル内検索",
-                        systemImage: "magnifyingglass",
-                        description: Text("このチャンネルの動画を検索します")
-                    )
+                }
+            } else {
+                ContentUnavailableView(
+                    "チャンネル内検索",
+                    systemImage: "magnifyingglass",
+                    description: Text("このチャンネルの動画を検索します")
+                )
+            }
+        }
+        .navigationTitle("チャンネル内検索")
+        .navigationBarTitleDisplayMode(.inline)
+        // .searchable はキャンセルで検索語が消えるため、vm に残る入力欄を置く
+        .safeAreaInset(edge: .bottom) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("チャンネル内を検索", text: $vm.searchQueryText)
+                    .submitLabel(.search)
+                    .onSubmit { Task { await vm.search(query: vm.searchQueryText) } }
+                    .accessibilityIdentifier("channel.searchField")
+                if !vm.searchQueryText.isEmpty {
+                    Button {
+                        vm.searchQueryText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("検索語を消す")
                 }
             }
-            .navigationTitle("チャンネル内検索")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "チャンネル内を検索")
-            .onSubmit(of: .search) {
-                Task { await vm.search(query: query) }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("閉じる") { dismiss() }
-                }
-            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
         }
     }
 }
@@ -434,17 +453,23 @@ struct ChannelPostView: View {
                     .font(.subheadline)
                     .textSelection(.enabled)
             }
-            if let imageURL = post.imageURL {
-                LazyImage(url: imageURL) { state in
-                    if let image = state.image {
-                        image.resizable().scaledToFit()
-                    } else {
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(Color(.secondarySystemBackground))
-                            .aspectRatio(1, contentMode: .fit)
+            if post.imageURLs.count > 1 {
+                // 複数画像は横に並べ、枚数も出す
+                VStack(alignment: .leading, spacing: 4) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 8) {
+                            ForEach(post.imageURLs, id: \.self) { url in
+                                postImage(url)
+                                    .frame(width: 260, height: 260)
+                            }
+                        }
                     }
+                    Text("\(post.imageURLs.count)枚の画像")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else if let imageURL = post.imageURL {
+                postImage(imageURL)
             }
             if let likeCount = post.likeCountText {
                 Label(likeCount, systemImage: "hand.thumbsup")
@@ -456,14 +481,33 @@ struct ChannelPostView: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    private func postImage(_ url: URL) -> some View {
+        LazyImage(url: url) { state in
+            if let image = state.image {
+                image.resizable().scaledToFill()
+            } else {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(.secondarySystemBackground))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
 }
 
 // MARK: - ホーム棚
 
 struct ChannelShelfView: View {
     let shelf: ChannelShelf
+    let availableTabs: [ChannelTab]
     let onSelectTab: (ChannelTab) -> Void
+    @State private var isExpanded = false
     @Environment(PlayerCoordinator.self) private var playerCoordinator
+
+    /// 行き先が無い棚は「もっと見る」でその場に全部出す
+    private var showsExpandButton: Bool {
+        shelf.destination == nil && shelf.hasMoreThanPreview
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -472,7 +516,11 @@ struct ChannelShelfView: View {
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
-                if let destination = shelf.destination {
+                if showsExpandButton {
+                    Button(isExpanded ? "閉じる" : "もっと見る") { isExpanded.toggle() }
+                        .font(.subheadline)
+                        .accessibilityIdentifier("channel.shelf.expand.\(shelf.title)")
+                } else if let destination = shelf.destination, shelf.isDestinationAvailable(in: availableTabs) {
                     switch destination {
                     case .playlist(let id, let title):
                         NavigationLink {
@@ -494,7 +542,7 @@ struct ChannelShelfView: View {
             if !shelf.videos.isEmpty {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
                           alignment: .leading, spacing: 16) {
-                    ForEach(shelf.videos.prefix(4)) { video in
+                    ForEach(isExpanded ? shelf.videos : Array(shelf.videos.prefix(4))) { video in
                         ChannelShelfVideoCard(video: video)
                             .videoRowInteraction(video: video) {
                                 playerCoordinator.play(video)
@@ -504,10 +552,10 @@ struct ChannelShelfView: View {
                 .padding(.horizontal, 16)
             }
             if !shelf.shorts.isEmpty {
-                ChannelShortsGrid(shorts: Array(shelf.shorts.prefix(6)))
+                ChannelShortsGrid(shorts: isExpanded ? shelf.shorts : Array(shelf.shorts.prefix(6)))
             }
             if !shelf.playlists.isEmpty {
-                ForEach(shelf.playlists) { playlist in
+                ForEach(isExpanded ? shelf.playlists : Array(shelf.playlists.prefix(4))) { playlist in
                     NavigationLink {
                         PlaylistDetailView(playlist: YTPlaylist(playlistId: playlist.playlistId, title: playlist.title))
                     } label: {
@@ -517,7 +565,7 @@ struct ChannelShelfView: View {
                 }
             }
             if !shelf.posts.isEmpty {
-                ForEach(shelf.posts.prefix(3)) { post in
+                ForEach(isExpanded ? shelf.posts : Array(shelf.posts.prefix(3))) { post in
                     ChannelPostView(post: post)
                     Divider()
                 }
@@ -525,7 +573,7 @@ struct ChannelShelfView: View {
             if !shelf.channels.isEmpty {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4),
                           alignment: .leading, spacing: 16) {
-                    ForEach(shelf.channels) { channel in
+                    ForEach(isExpanded ? shelf.channels : Array(shelf.channels.prefix(8))) { channel in
                         NavigationLink(value: ChannelDestination(channelId: channel.channelId)) {
                             VStack(spacing: 6) {
                                 if let url = channel.avatarURL {
