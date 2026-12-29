@@ -12,7 +12,6 @@ import CryptoKit
 enum ChannelTab: String, CaseIterable {
     case home = "ホーム"
     case videos = "動画"
-    case shorts = "ショート"
     case live = "ライブ"
     case podcasts = "ポッドキャスト"
     case playlists = "再生リスト"
@@ -25,7 +24,6 @@ enum ChannelTab: String, CaseIterable {
         switch self {
         case .home: return nil
         case .videos: return "EgZ2aWRlb3PyBgQKAjoA"
-        case .shorts: return "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
         case .live: return "EgdzdHJlYW1z8gYECgJ6AA%3D%3D"
         case .podcasts: return "Eghwb2RjYXN0c_IGBQoDugEA"
         case .playlists: return "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA"
@@ -51,7 +49,6 @@ enum ChannelTab: String, CaseIterable {
         switch name {
         case "featured": self = .home
         case "videos": self = .videos
-        case "shorts": self = .shorts
         case "streams": self = .live
         case "podcasts": self = .podcasts
         case "playlists": self = .playlists
@@ -66,7 +63,6 @@ enum ChannelTab: String, CaseIterable {
         switch title {
         case "ホーム", "Home": self = .home
         case "動画", "Videos": self = .videos
-        case "ショート", "Shorts": self = .shorts
         case "ライブ", "Live": self = .live
         case "ポッドキャスト", "Podcasts": self = .podcasts
         case "再生リスト", "Playlists": self = .playlists
@@ -78,7 +74,7 @@ enum ChannelTab: String, CaseIterable {
     }
 
     /// 一覧の並び替えチップを出すタブか
-    var supportsSort: Bool { self == .videos || self == .shorts || self == .live }
+    var supportsSort: Bool { self == .videos || self == .live }
 }
 
 /// 応答に実際にあったチャンネルタブと、その取得 params
@@ -202,19 +198,18 @@ struct ChannelShelf: Identifiable {
     var id: String
     let title: String
     var videos: [VideoItem] = []
-    var shorts: [VideoItem] = []
     var playlists: [ChannelPlaylistItem] = []
     var posts: [ChannelPostItem] = []
     var channels: [ChannelShelfChannel] = []
     var destination: ChannelShelfDestination? = nil
 
     var isEmpty: Bool {
-        videos.isEmpty && shorts.isEmpty && playlists.isEmpty && posts.isEmpty && channels.isEmpty
+        videos.isEmpty && playlists.isEmpty && posts.isEmpty && channels.isEmpty
     }
 
     /// 折りたたんだ状態で見せる件数を超えているか（行き先が無い棚の「もっと見る」判定）
     var hasMoreThanPreview: Bool {
-        videos.count > 4 || shorts.count > 6 || playlists.count > 4 || posts.count > 3 || channels.count > 8
+        videos.count > 4 || playlists.count > 4 || posts.count > 3 || channels.count > 8
     }
 
     /// 行き先のタブがこのチャンネルに実際にあるか（再生リスト行きは常に出せる）
@@ -230,7 +225,6 @@ struct ChannelShelf: Identifiable {
 /// チャンネルタブ 1 ページ分
 struct ChannelTabContent {
     var videos: [VideoItem] = []
-    var shorts: [VideoItem] = []
     var playlists: [ChannelPlaylistItem] = []
     var posts: [ChannelPostItem] = []
     var shelves: [ChannelShelf] = []
@@ -238,7 +232,7 @@ struct ChannelTabContent {
     var continuation: String? = nil
 
     var isEmpty: Bool {
-        videos.isEmpty && shorts.isEmpty && playlists.isEmpty && posts.isEmpty && shelves.isEmpty
+        videos.isEmpty && playlists.isEmpty && posts.isEmpty && shelves.isEmpty
     }
 }
 
@@ -267,7 +261,7 @@ struct ContentClient {
     var subscribe: (_ channelId: String) async throws -> Void
     /// チャンネル登録を解除する
     var unsubscribe: (_ channelId: String) async throws -> Void
-    /// チャンネルタブの中身（動画・ショート・再生リスト・投稿・棚・並び替え）をまとめて取得
+    /// チャンネルタブの中身（動画・再生リスト・投稿・棚・並び替え）をまとめて取得
     var fetchChannelTabContent: (_ channelId: String, _ tab: ChannelTab, _ params: String?) async throws -> ChannelTabContent
     /// チャンネルタブの続き・並び替え結果を continuation で取得
     var fetchChannelContinuation: (_ continuation: String) async throws -> ChannelTabContent

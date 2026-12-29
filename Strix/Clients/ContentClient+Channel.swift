@@ -245,14 +245,13 @@ extension ContentClient {
         // ホームの続き（continuation 応答）でも棚が返る
         content.shelves = parseShelves(from: root)
         content.videos = parseChannelVideos(from: root)
-        content.shorts = parseShorts(from: root)
         content.playlists = parsePlaylistLockups(from: root) + parseGridShows(from: root)
         content.posts = parsePosts(from: root)
         return content
     }
 
     static func parseChannelVideos(from root: Any) -> [VideoItem] {
-        let shortIds = Set(parseShorts(from: root).map(\.videoId))
+        let shortIds = shortVideoIds(from: root)
         var seen = Set<String>()
         return findVideoRenderers(in: root)
             .filter { renderer in
@@ -298,24 +297,25 @@ extension ContentClient {
         return options
     }
 
-    static func parseShorts(from root: Any) -> [VideoItem] {
-        var items: [VideoItem] = []
-        var seen = Set<String>()
-        collectValues(forKey: "shortsLockupViewModel", in: root) { value in
-            guard let vm = value as? [String: Any] else { return }
-            let command = (vm["onTap"] as? [String: Any])?["innertubeCommand"] as? [String: Any]
-            guard let videoId = (command?["reelWatchEndpoint"] as? [String: Any])?["videoId"] as? String,
-                  seen.insert(videoId).inserted else { return }
-            let overlay = vm["overlayMetadata"] as? [String: Any]
-            let title = (overlay?["primaryText"] as? [String: Any])?["content"] as? String ?? ""
-            let parts = (overlay?["secondRow"] as? [String: Any])?["metadataParts"] as? [[String: Any]]
-            let thumbVM = (vm["thumbnailViewModel"] as? [String: Any])?["thumbnailViewModel"] as? [String: Any]
-            let sources = (thumbVM?["image"] as? [String: Any])?["sources"] as? [[String: Any]]
-            items.append(VideoItem(videoId: videoId, title: title,
-                                   thumbnailURL: imageURL(from: sources?.last?["url"] as? String),
-                                   viewCountText: (parts?.first?["text"] as? [String: Any])?["content"] as? String))
+    /// 一覧に普通の動画として紛れ込むショートを除くため、ID だけを集める。
+    /// 検索結果では videoRenderer のまま reelWatchEndpoint や SHORTS の印で届く。
+    static func shortVideoIds(from root: Any) -> Set<String> {
+        var ids = Set<String>()
+        collectValues(forKey: "reelWatchEndpoint", in: root) { value in
+            if let videoId = (value as? [String: Any])?["videoId"] as? String {
+                ids.insert(videoId)
+            }
         }
-        return items
+        collectValues(forKey: "videoRenderer", in: root) { value in
+            guard let renderer = value as? [String: Any],
+                  let videoId = renderer["videoId"] as? String else { return }
+            let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] ?? []
+            let isShort = overlays.contains {
+                ($0["thumbnailOverlayTimeStatusRenderer"] as? [String: Any])?["style"] as? String == "SHORTS"
+            }
+            if isShort { ids.insert(videoId) }
+        }
+        return ids
     }
 
     static func parsePosts(from root: Any) -> [ChannelPostItem] {
@@ -467,24 +467,18 @@ extension ContentClient {
             if let parsed = parseShelf(shelf, index: shelves.count) { shelves.append(parsed) }
             return
         }
-        if let reel = dict["reelShelfRenderer"] as? [String: Any] {
-            let title = ((reel["title"] as? [String: Any])?["runs"] as? [[String: Any]])?.joinedText ?? "ショート"
-            let shorts = parseShorts(from: reel["items"] ?? [])
-            if !shorts.isEmpty {
-                shelves.append(ChannelShelf(id: "reel-\(shelves.count)", title: title, shorts: shorts, destination: .tab(.shorts)))
-            }
-            return
-        }
+        // ショートの棚は見出しごと出さない
+        if dict["reelShelfRenderer"] != nil { return }
         for value in dict.values { collectShelfItems(in: value, into: &shelves) }
     }
 
     private static func parseShelf(_ shelf: [String: Any], index: Int) -> ChannelShelf? {
         let title = ((shelf["title"] as? [String: Any])?["runs"] as? [[String: Any]])?.joinedText ?? ""
-        guard !title.isEmpty else { return nil }
+        // ショートの棚は見出しごと出さない
+        guard !title.isEmpty, title != "ショート", title != "Shorts" else { return nil }
         let items = ((shelf["content"] as? [String: Any])?["horizontalListRenderer"] as? [String: Any])?["items"] as? [Any] ?? []
         var result = ChannelShelf(id: "shelf-\(index)-\(title)", title: title)
         result.videos = parseChannelVideos(from: items)
-        result.shorts = parseShorts(from: items)
         result.playlists = parsePlaylistLockups(from: items)
         result.posts = parsePosts(from: items)
         result.channels = parseGridChannels(from: items)

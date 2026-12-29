@@ -38,6 +38,9 @@ final class ChannelViewModel {
     /// 読み込み済みのチャンネル。詳細から戻るたびに読み直さない
     private var loadedChannelId: String?
 
+    /// ショートだけのページが続くことがあるため、1 回の追加読み込みで試すページ数の上限
+    static let maxEmptyPagesPerLoad = 5
+
     private let contentClient: ContentClient
 
     init(contentClient: ContentClient = .live) {
@@ -128,28 +131,38 @@ final class ChannelViewModel {
     }
 
     func loadMore(tab: ChannelTab) async {
-        guard let continuation = tabContents[tab]?.continuation,
+        guard var token = tabContents[tab]?.continuation,
               !loadingMoreTabs.contains(tab) else { return }
         loadingMoreTabs.insert(tab)
         defer { loadingMoreTabs.remove(tab) }
-        do {
-            let page = try await contentClient.fetchChannelContinuation(continuation)
-            // 待っている間に並び替え等で一覧が入れ替わっていたら、古い続きは足さない
-            guard var content = tabContents[tab], content.continuation == continuation else { return }
-            content.videos = Self.merged(content.videos, page.videos)
-            content.shorts = Self.merged(content.shorts, page.shorts)
-            content.playlists = Self.mergedPlaylists(content.playlists, page.playlists)
-            content.posts = Self.mergedPosts(content.posts, page.posts)
-            content.shelves = Self.mergedShelves(content.shelves, page.shelves)
-            if !page.sortOptions.isEmpty { content.sortOptions = page.sortOptions }
-            content.continuation = page.continuation
-            tabContents[tab] = content
-        } catch {
-            strixLog("チャンネル次ページ取得エラー: \(error.localizedDescription)")
-            if tabContents[tab]?.continuation == continuation {
-                tabContents[tab]?.continuation = nil
+        for _ in 0..<Self.maxEmptyPagesPerLoad {
+            do {
+                let page = try await contentClient.fetchChannelContinuation(token)
+                // 待っている間に並び替え等で一覧が入れ替わっていたら、古い続きは足さない
+                guard var content = tabContents[tab], content.continuation == token else { return }
+                let countBefore = Self.itemCount(content)
+                content.videos = Self.merged(content.videos, page.videos)
+                content.playlists = Self.mergedPlaylists(content.playlists, page.playlists)
+                content.posts = Self.mergedPosts(content.posts, page.posts)
+                content.shelves = Self.mergedShelves(content.shelves, page.shelves)
+                if !page.sortOptions.isEmpty { content.sortOptions = page.sortOptions }
+                content.continuation = page.continuation
+                tabContents[tab] = content
+                // ショートだけのページでは何も増えないので、続きがあれば次も試す
+                guard Self.itemCount(content) == countBefore, let next = page.continuation else { return }
+                token = next
+            } catch {
+                strixLog("チャンネル次ページ取得エラー: \(error.localizedDescription)")
+                if tabContents[tab]?.continuation == token {
+                    tabContents[tab]?.continuation = nil
+                }
+                return
             }
         }
+    }
+
+    private static func itemCount(_ content: ChannelTabContent) -> Int {
+        content.videos.count + content.playlists.count + content.posts.count + content.shelves.count
     }
 
     /// 並び替えチップを適用する。失敗したら今の一覧を残す。
@@ -191,7 +204,21 @@ final class ChannelViewModel {
         lastSearchQuery = trimmed
         defer { isSearching = false }
         do {
-            searchContent = try await contentClient.fetchChannelSearch(channelId, trimmed)
+            var content = try await contentClient.fetchChannelSearch(channelId, trimmed)
+            // 先頭がショートだけのページでも、空のまま終わらず続きを試す
+            for _ in 1..<Self.maxEmptyPagesPerLoad {
+                guard content.videos.isEmpty, let token = content.continuation else { break }
+                do {
+                    let page = try await contentClient.fetchChannelContinuation(token)
+                    content.videos = Self.merged(content.videos, page.videos)
+                    content.continuation = page.continuation
+                } catch {
+                    strixLog("チャンネル検索次ページ取得エラー: \(error.localizedDescription)")
+                    content.continuation = nil
+                    break
+                }
+            }
+            searchContent = content
         } catch {
             searchError = error.localizedDescription
             searchContent = ChannelTabContent()
@@ -199,21 +226,27 @@ final class ChannelViewModel {
     }
 
     func loadMoreSearch() async {
-        guard let continuation = searchContent?.continuation, !isLoadingMoreSearch else { return }
+        guard var token = searchContent?.continuation, !isLoadingMoreSearch else { return }
         isLoadingMoreSearch = true
         defer { isLoadingMoreSearch = false }
-        do {
-            let page = try await contentClient.fetchChannelContinuation(continuation)
-            // 待っている間に新しい検索が始まっていたら、古い続きは足さない
-            guard var content = searchContent, content.continuation == continuation else { return }
-            content.videos = Self.merged(content.videos, page.videos)
-            content.shorts = Self.merged(content.shorts, page.shorts)
-            content.continuation = page.continuation
-            searchContent = content
-        } catch {
-            strixLog("チャンネル検索次ページ取得エラー: \(error.localizedDescription)")
-            if searchContent?.continuation == continuation {
-                searchContent?.continuation = nil
+        for _ in 0..<Self.maxEmptyPagesPerLoad {
+            do {
+                let page = try await contentClient.fetchChannelContinuation(token)
+                // 待っている間に新しい検索が始まっていたら、古い続きは足さない
+                guard var content = searchContent, content.continuation == token else { return }
+                let countBefore = content.videos.count
+                content.videos = Self.merged(content.videos, page.videos)
+                content.continuation = page.continuation
+                searchContent = content
+                // ショートだけのページでは何も増えないので、続きがあれば次も試す
+                guard content.videos.count == countBefore, let next = page.continuation else { return }
+                token = next
+            } catch {
+                strixLog("チャンネル検索次ページ取得エラー: \(error.localizedDescription)")
+                if searchContent?.continuation == token {
+                    searchContent?.continuation = nil
+                }
+                return
             }
         }
     }
@@ -251,7 +284,7 @@ final class ChannelViewModel {
     /// 同じ中身の棚だけを除き、ID が重なる別の棚は ID を付け替えて残す。
     static func mergedShelves(_ current: [ChannelShelf], _ page: [ChannelShelf]) -> [ChannelShelf] {
         func signature(_ shelf: ChannelShelf) -> String {
-            ([shelf.title] + shelf.videos.map(\.videoId) + shelf.shorts.map(\.videoId)
+            ([shelf.title] + shelf.videos.map(\.videoId)
                 + shelf.playlists.map(\.playlistId) + shelf.posts.map(\.id)
                 + shelf.channels.map(\.channelId)).joined(separator: "|")
         }
@@ -575,8 +608,6 @@ struct ChannelView: View {
             switch tab {
             case .home:
                 homeContent(content)
-            case .shorts:
-                shortsContent(content.shorts.isEmpty ? content.videos : content.shorts)
             case .playlists, .podcasts, .shows, .releases:
                 collectionsContent(content.playlists, tab: tab)
             case .posts:
@@ -673,15 +704,6 @@ struct ChannelView: View {
                 .videoRowInteraction(video: video) {
                     playerCoordinator.play(video)
                 }
-        }
-    }
-
-    @ViewBuilder
-    private func shortsContent(_ shorts: [VideoItem]) -> some View {
-        if shorts.isEmpty {
-            emptyContent(tab: .shorts)
-        } else {
-            ChannelShortsGrid(shorts: shorts)
         }
     }
 

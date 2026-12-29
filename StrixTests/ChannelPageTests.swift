@@ -86,8 +86,11 @@ struct ChannelInfoParsingTests {
 
     @Test func onlyExistingSupportedTabsAreShown() {
         let info = ContentClient.parseChannelInfo(from: response(), channelId: "UC123")
-        #expect(info.tabs == [.home, .videos, .shorts])
-        #expect(info.params(for: .shorts) == "EgZzaG9ydHPyBgUKA5oBAA%3D%3D")
+        // 応答にショートのタブがあってもタブ列には出さない
+        #expect(info.tabs == [.home, .videos])
+        #expect(ChannelTab(params: "EgZzaG9ydHPyBgUKA5oBAA%3D%3D") == nil)
+        #expect(ChannelTab(title: "ショート") == nil)
+        #expect(ChannelTab(title: "Shorts") == nil)
     }
 
     @Test func tabFromParams() {
@@ -207,22 +210,42 @@ struct ChannelTabContentParsingTests {
         #expect(content.sortOptions.first?.selected == true)
     }
 
-    @Test func shortsAndPodcastAndShowAndPost() {
-        let shorts: [String: Any] = ["contents": [[
-            "shortsLockupViewModel": [
-                "onTap": ["innertubeCommand": ["reelWatchEndpoint": ["videoId": "s1"]]],
-                "overlayMetadata": [
-                    "primaryText": ["content": "ショート1"],
-                    "secondRow": ["metadataParts": [["text": ["content": "46万回視聴"]]]]
-                ],
-                "thumbnailViewModel": ["thumbnailViewModel": ["image": ["sources": [["url": "https://i.ytimg.com/vi/s1/sar.jpg"]]]]]
-            ]
-        ]]]
-        let parsedShorts = ContentClient.parseChannelTabContent(from: shorts, tab: .shorts)
-        #expect(parsedShorts.shorts.first?.videoId == "s1")
-        #expect(parsedShorts.shorts.first?.viewCountText == "46万回視聴")
-        #expect(parsedShorts.videos.isEmpty)
+    @Test func shortsAreDroppedFromSearchResults() {
+        // 検索結果にショートが混ざっても出さず、普通の動画として紛れ込む分も除く
+        func shortLockup(id: String) -> [String: Any] {
+            ["shortsLockupViewModel": [
+                "onTap": ["innertubeCommand": ["reelWatchEndpoint": ["videoId": id]]],
+                "overlayMetadata": ["primaryText": ["content": "ショート\(id)"]]
+            ]]
+        }
+        // 実際の検索応答では videoRenderer のまま reelWatchEndpoint / SHORTS の印で届く
+        func videoRenderer(id: String, title: String, endpoint: String, style: String) -> [String: Any] {
+            ["videoRenderer": [
+                "videoId": id,
+                "title": ["runs": [["text": title]]],
+                "navigationEndpoint": [endpoint: ["videoId": id]],
+                "thumbnailOverlays": [["thumbnailOverlayTimeStatusRenderer": ["style": style]]]
+            ]]
+        }
+        let search: [String: Any] = ["contents": [
+            lockup(id: "v1", title: "動画1"),
+            shortLockup(id: "s1"),
+            lockup(id: "s1", title: "ショートs1"),
+            videoRenderer(id: "s3", title: "ショートs3", endpoint: "reelWatchEndpoint", style: "SHORTS"),
+            videoRenderer(id: "s4", title: "ショートs4", endpoint: "watchEndpoint", style: "SHORTS"),
+            videoRenderer(id: "v3", title: "動画3", endpoint: "watchEndpoint", style: "DEFAULT"),
+            ["reelShelfRenderer": [
+                "title": ["runs": [["text": "ショート"]]],
+                "items": [shortLockup(id: "s2")]
+            ]],
+            lockup(id: "v2", title: "動画2")
+        ]]
+        let parsed = ContentClient.parseChannelTabContent(from: search)
+        #expect(parsed.videos.map(\.videoId) == ["v1", "v3", "v2"])
+        #expect(parsed.shelves.isEmpty)
+    }
 
+    @Test func podcastAndShowAndPost() {
         let podcast: [String: Any] = ["contents": [lockup(id: "PLpod", title: "ポッドキャスト", type: "LOCKUP_CONTENT_TYPE_PODCAST")]]
         #expect(ContentClient.parseChannelTabContent(from: podcast, tab: .podcasts).playlists.first?.playlistId == "PLpod")
 
@@ -277,6 +300,13 @@ struct ChannelTabContentParsingTests {
                         ]]]
                     ]
                 ]]]],
+                shelf(title: "おすすめ", endpoint: [:],
+                      items: [lockup(id: "v3", title: "動画3"),
+                              ["shortsLockupViewModel": [
+                                  "onTap": ["innertubeCommand": ["reelWatchEndpoint": ["videoId": "s2"]]],
+                                  "overlayMetadata": ["primaryText": ["content": "ショート2"]]
+                              ]],
+                              lockup(id: "s2", title: "ショート2")]),
                 shelf(title: "人気動画", endpoint: ["browseId": "VLPLpopular"],
                       items: [lockup(id: "v2", title: "動画2")]),
                 shelf(title: "他のチャンネル", endpoint: [:],
@@ -288,10 +318,11 @@ struct ChannelTabContentParsingTests {
             ]]]]
         ]]]]]
         let content = ContentClient.parseChannelTabContent(from: json, tab: .home)
-        #expect(content.shelves.map(\.title) == ["動画", "ショート", "人気動画", "他のチャンネル"])
+        // ショートの棚は見出しごと消え、前後の棚は残る。混ざった棚ではショートだけ除く
+        #expect(content.shelves.map(\.title) == ["動画", "おすすめ", "人気動画", "他のチャンネル"])
         #expect(content.shelves[0].videos.first?.videoId == "v1")
         if case .tab(let tab) = content.shelves[0].destination { #expect(tab == .videos) } else { Issue.record("動画棚の行き先が動画タブでない") }
-        #expect(content.shelves[1].shorts.first?.videoId == "s1")
+        #expect(content.shelves[1].videos.map(\.videoId) == ["v3"])
         if case .playlist(let id, _) = content.shelves[2].destination { #expect(id == "PLpopular") } else { Issue.record("棚の行き先が再生リストでない") }
         #expect(content.shelves[3].channels.first?.channelId == "UCother")
     }
@@ -304,7 +335,7 @@ struct ChannelPageViewModelTests {
     private func info(tabs: [ChannelTabInfo] = [
         ChannelTabInfo(tab: .home, params: nil),
         ChannelTabInfo(tab: .videos, params: "videos-params"),
-        ChannelTabInfo(tab: .shorts, params: "shorts-params")
+        ChannelTabInfo(tab: .live, params: "live-params")
     ]) -> ChannelInfo {
         ChannelInfo(channelId: "UC123", name: "テスト", handle: "@test", subscriberCount: nil,
                     videoCount: nil, avatarURL: nil, bannerURL: nil,
@@ -318,9 +349,9 @@ struct ChannelPageViewModelTests {
         )
         let vm = ChannelViewModel(contentClient: client)
         await vm.load(channelId: "UC123")
-        #expect(vm.availableTabs == [.home, .videos, .shorts])
+        #expect(vm.availableTabs == [.home, .videos, .live])
         #expect(vm.adjacentTab(1) == .videos)
-        vm.selectedTab = .shorts
+        vm.selectedTab = .live
         #expect(vm.adjacentTab(1) == nil)
         #expect(vm.adjacentTab(-1) == .videos)
     }
@@ -374,15 +405,26 @@ struct ChannelPageViewModelTests {
     }
 
     @Test func searchAndLoadMore() async {
+        var tokens: [String] = []
         let client = ContentClient.mock(
             fetchChannel: { _ in self.info() },
             fetchChannelTabContent: { _, _, _ in ChannelTabContent() },
-            fetchChannelContinuation: { _ in
-                ChannelTabContent(videos: [VideoItem(videoId: "r2", title: "結果2")])
+            fetchChannelContinuation: { token in
+                tokens.append(token)
+                switch token {
+                case "search-page2":
+                    return ChannelTabContent(videos: [VideoItem(videoId: "r1", title: "結果1")], continuation: "search-page3")
+                case "search-page3":
+                    // ショートだけのページ（何も増えない）
+                    return ChannelTabContent(continuation: "search-page4")
+                default:
+                    return ChannelTabContent(videos: [VideoItem(videoId: "r2", title: "結果2")])
+                }
             },
             fetchChannelSearch: { _, query in
                 #expect(query == "ゲーム")
-                return ChannelTabContent(videos: [VideoItem(videoId: "r1", title: "結果1")], continuation: "search-page2")
+                // 先頭もショートだけのページ
+                return ChannelTabContent(continuation: "search-page2")
             }
         )
         let vm = ChannelViewModel(contentClient: client)
@@ -391,6 +433,32 @@ struct ChannelPageViewModelTests {
         #expect(vm.searchContent?.videos.map(\.videoId) == ["r1"])
         await vm.loadMoreSearch()
         #expect(vm.searchContent?.videos.map(\.videoId) == ["r1", "r2"])
+        #expect(tokens == ["search-page2", "search-page3", "search-page4"])
+    }
+
+    @Test func loadMoreSkipsShortsOnlyPages() async {
+        var tokens: [String] = []
+        let client = ContentClient.mock(
+            fetchChannel: { _ in self.info() },
+            fetchChannelTabContent: { _, tab, _ in
+                tab == .videos
+                    ? ChannelTabContent(videos: [VideoItem(videoId: "v1", title: "動画1")], continuation: "page-short")
+                    : ChannelTabContent()
+            },
+            fetchChannelContinuation: { token in
+                tokens.append(token)
+                return token == "page-short"
+                    ? ChannelTabContent(continuation: "page-next")
+                    : ChannelTabContent(videos: [VideoItem(videoId: "v2", title: "動画2")])
+            }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        await vm.selectTab(.videos)
+        await vm.loadMore(tab: .videos)
+        #expect(vm.tabContents[.videos]?.videos.map(\.videoId) == ["v1", "v2"])
+        #expect(tokens == ["page-short", "page-next"])
+        #expect(!vm.hasMore(.videos))
     }
 
     @Test func aboutLoadsOnce() async {
@@ -535,9 +603,9 @@ struct ChannelPageFixTests {
         let noDestination = ChannelShelf(id: "s1", title: "おすすめ", videos: videos)
         #expect(noDestination.hasMoreThanPreview)
         #expect(!noDestination.isDestinationAvailable(in: [.home, .videos]))
-        let tabDestination = ChannelShelf(id: "s2", title: "ショート", videos: videos, destination: .tab(.shorts))
+        let tabDestination = ChannelShelf(id: "s2", title: "ライブ", videos: videos, destination: .tab(.live))
         #expect(!tabDestination.isDestinationAvailable(in: [.home, .videos]))
-        #expect(tabDestination.isDestinationAvailable(in: [.home, .shorts]))
+        #expect(tabDestination.isDestinationAvailable(in: [.home, .live]))
         let playlistDestination = ChannelShelf(id: "s3", title: "再生リスト", videos: videos,
                                                destination: .playlist(id: "PL1", title: "再生リスト"))
         #expect(playlistDestination.isDestinationAvailable(in: [.home]))

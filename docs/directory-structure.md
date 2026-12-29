@@ -28,7 +28,7 @@ strix/
 │   │   │   └── MiniPlayerBar.swift  # ミニプレイヤー（右下の小窓映像ウィンドウ）
 │   │   ├── Channel/
 │   │   │   ├── ChannelView.swift    # チャンネルページ（実在タブ・共有・並び替え・横スワイプ）
-│   │   │   └── ChannelSubviews.swift # ヘッダー・概要シート・チャンネル内検索・ショート・投稿・ホーム棚
+│   │   │   └── ChannelSubviews.swift # ヘッダー・概要シート・チャンネル内検索・投稿・ホーム棚
 │   │   ├── Account/
 │   │   │   ├── HistoryView.swift    # 視聴履歴
 │   │   │   └── PlaylistDetailView.swift  # プレイリスト動画一覧

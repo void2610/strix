@@ -286,7 +286,7 @@ struct ChannelSearchView: View {
             } else if let error = vm.searchError {
                 ContentUnavailableView("検索に失敗しました", systemImage: "wifi.exclamationmark", description: Text(error))
             } else if let content = vm.searchContent {
-                if content.videos.isEmpty && content.shorts.isEmpty {
+                if content.videos.isEmpty && content.continuation == nil {
                     ContentUnavailableView.search(text: vm.lastSearchQuery)
                 } else {
                     ScrollView {
@@ -297,9 +297,6 @@ struct ChannelSearchView: View {
                                         playerCoordinator.play(video)
                                     }
                                 Divider()
-                            }
-                            if !content.shorts.isEmpty {
-                                ChannelShortsGrid(shorts: content.shorts)
                             }
                             if content.continuation != nil || vm.isLoadingMoreSearch {
                                 ProgressView()
@@ -351,55 +348,6 @@ struct ChannelSearchView: View {
             // 結果が残っているときはキーボードを出さない
             if vm.searchQueryText.isEmpty { isFieldFocused = true }
         }
-    }
-}
-
-// MARK: - ショート
-
-struct ChannelShortsGrid: View {
-    let shorts: [VideoItem]
-    @Environment(PlayerCoordinator.self) private var playerCoordinator
-
-    private let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 4), count: 3)
-
-    var body: some View {
-        LazyVGrid(columns: columns, spacing: 4) {
-            ForEach(shorts) { video in
-                ChannelShortCell(video: video)
-                    .videoRowInteraction(video: video) {
-                        playerCoordinator.play(video)
-                    }
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 8)
-        .accessibilityIdentifier("channel.shortsGrid")
-    }
-}
-
-struct ChannelShortCell: View {
-    let video: VideoItem
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ChannelAspectImage(url: video.thumbnailURL, aspectRatio: 9 / 16)
-                .overlay(alignment: .bottomLeading) {
-                    if let viewCount = video.viewCountText {
-                        Text(viewCount)
-                            .font(.caption2.bold())
-                            .foregroundStyle(.white)
-                            .shadow(radius: 2)
-                            .padding(6)
-                    }
-                }
-            // 1行と2行が混ざっても行の上端と次の行がずれないよう、2行分の高さを取る
-            Text(video.title)
-                .font(.caption)
-                .lineLimit(2, reservesSpace: true)
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -585,9 +533,6 @@ struct ChannelShelfView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-            }
-            if !shelf.shorts.isEmpty {
-                ChannelShortsGrid(shorts: isExpanded ? shelf.shorts : Array(shelf.shorts.prefix(6)))
             }
             if !shelf.playlists.isEmpty {
                 ForEach(isExpanded ? shelf.playlists : Array(shelf.playlists.prefix(4))) { playlist in
