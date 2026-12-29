@@ -538,7 +538,7 @@ struct ChannelView: View {
                             .background(option.selected ? Color.primary : Color(.secondarySystemBackground), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("channel.sort.\(option.title)")
+                    .accessibilityIdentifier("channel.sort.\(tab.rawValue).\(option.title)")
                 }
             }
             .padding(.horizontal, 16)
