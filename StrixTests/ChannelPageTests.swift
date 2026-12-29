@@ -144,6 +144,19 @@ struct ChannelAboutParsingTests {
         #expect(about.description == nil)
         #expect(about.links.isEmpty)
     }
+
+    @Test func aboutValueDropsDuplicatedTitle() {
+        // 見出しと値で同じ言葉が二重にならない
+        #expect(ChannelAboutSheet.displayValue(title: "チャンネル登録者数", value: "チャンネル登録者数 2000万人") == "2000万人")
+        #expect(ChannelAboutSheet.displayValue(title: "動画", value: "3,852 本の動画") == "3,852 本")
+        #expect(ChannelAboutSheet.displayValue(title: "動画", value: "3852 本の動画") == "3852 本")
+        // 二重でない値はそのまま
+        #expect(ChannelAboutSheet.displayValue(title: "総再生回数", value: "17,149,004,847回視聴") == "17,149,004,847回視聴")
+        #expect(ChannelAboutSheet.displayValue(title: "登録日", value: "2011/07/19 に登録") == "2011/07/19 に登録")
+        #expect(ChannelAboutSheet.displayValue(title: "国", value: "日本") == "日本")
+        #expect(ChannelAboutSheet.displayValue(title: "動画", value: nil) == nil)
+        #expect(ChannelAboutSheet.displayValue(title: "動画", value: "  ") == nil)
+    }
 }
 
 // MARK: - タブ中身解析

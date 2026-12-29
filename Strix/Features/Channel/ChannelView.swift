@@ -727,15 +727,7 @@ struct ChannelView: View {
     @ViewBuilder
     private func bannerSection(info: ChannelInfo) -> some View {
         if let bannerURL = info.bannerURL {
-            LazyImage(url: bannerURL) { state in
-                if let image = state.image {
-                    image.resizable().scaledToFill()
-                } else {
-                    Color(.secondarySystemBackground)
-                }
-            }
-            .aspectRatio(6.2, contentMode: .fit)
-            .clipped()
+            ChannelAspectImage(url: bannerURL, aspectRatio: 6.2, cornerRadius: 0)
         }
     }
 }

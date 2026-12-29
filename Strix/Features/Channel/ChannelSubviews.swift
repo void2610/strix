@@ -7,6 +7,31 @@ import SwiftUI
 import NukeUI
 import YouTubeKit
 
+/// 枠の大きさを先に決めてから画像を重ねる。
+/// scaledToFill の画像そのものを配置に使うと、画像の大きさで枠が広がり、列がずれて端が切れる。
+struct ChannelAspectImage: View {
+    let url: URL?
+    let aspectRatio: CGFloat
+    var cornerRadius: CGFloat = 8
+
+    var body: some View {
+        Color(.secondarySystemBackground)
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .overlay {
+                if let url {
+                    LazyImage(url: url) { state in
+                        if let image = state.image {
+                            image.resizable().scaledToFill()
+                        } else {
+                            Color.clear
+                        }
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}
+
 // MARK: - ヘッダー
 
 struct ChannelHeaderView: View {
@@ -203,9 +228,24 @@ struct ChannelAboutSheet: View {
         .presentationDetents([.medium, .large])
     }
 
+    /// 値に見出しと同じ言葉が入っていたら外す（例: 「チャンネル登録者数 2000万人」「3,852 本の動画」）
+    static func displayValue(title: String, value: String?) -> String? {
+        guard var text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        if text.hasPrefix(title) {
+            text = String(text.dropFirst(title.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " 　・:："))
+        }
+        for suffix in ["の\(title)", title] where text.hasSuffix(suffix) && text.count > suffix.count {
+            text = String(text.dropLast(suffix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        return text.isEmpty ? nil : text
+    }
+
     @ViewBuilder
     private func infoRow(_ title: String, _ value: String?) -> some View {
-        if let value, !value.isEmpty {
+        if let value = Self.displayValue(title: title, value: value) {
             HStack {
                 Text(title)
                 Spacer()
@@ -320,7 +360,7 @@ struct ChannelShortsGrid: View {
     let shorts: [VideoItem]
     @Environment(PlayerCoordinator.self) private var playerCoordinator
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 3)
+    private let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 4), count: 3)
 
     var body: some View {
         LazyVGrid(columns: columns, spacing: 4) {
@@ -342,35 +382,24 @@ struct ChannelShortCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Group {
-                if let url = video.thumbnailURL {
-                    LazyImage(url: url) { state in
-                        if let image = state.image {
-                            image.resizable().scaledToFill()
-                        } else {
-                            Color(.secondarySystemBackground)
-                        }
+            ChannelAspectImage(url: video.thumbnailURL, aspectRatio: 9 / 16)
+                .overlay(alignment: .bottomLeading) {
+                    if let viewCount = video.viewCountText {
+                        Text(viewCount)
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .shadow(radius: 2)
+                            .padding(6)
                     }
-                } else {
-                    Color(.secondarySystemBackground)
                 }
-            }
-            .aspectRatio(9 / 16, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(alignment: .bottomLeading) {
-                if let viewCount = video.viewCountText {
-                    Text(viewCount)
-                        .font(.caption2.bold())
-                        .foregroundStyle(.white)
-                        .shadow(radius: 2)
-                        .padding(6)
-                }
-            }
+            // 1行と2行が混ざっても行の上端と次の行がずれないよう、2行分の高さを取る
             Text(video.title)
                 .font(.caption)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
                 .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -463,10 +492,9 @@ struct ChannelPostView: View {
             if post.imageURLs.count > 1 {
                 // 複数画像は2列に並べ、枚数も出す（横スクロールはタブの横スワイプと取り合うため）
                 VStack(alignment: .leading, spacing: 4) {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.flexible(minimum: 0), spacing: 8), GridItem(.flexible(minimum: 0), spacing: 8)], spacing: 8) {
                         ForEach(post.imageURLs, id: \.self) { url in
                             postImage(url)
-                                .aspectRatio(1, contentMode: .fit)
                         }
                     }
                     Text("\(post.imageURLs.count)枚の画像")
@@ -498,15 +526,7 @@ struct ChannelPostView: View {
     }
 
     private func postImage(_ url: URL) -> some View {
-        LazyImage(url: url) { state in
-            if let image = state.image {
-                image.resizable().scaledToFill()
-            } else {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(.secondarySystemBackground))
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        ChannelAspectImage(url: url, aspectRatio: 1, cornerRadius: 12)
     }
 }
 
@@ -555,7 +575,7 @@ struct ChannelShelfView: View {
 
             // 横スクロールにするとタブの横スワイプと競合するため、棚の中は縦に並べる
             if !shelf.videos.isEmpty {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                LazyVGrid(columns: [GridItem(.flexible(minimum: 0), spacing: 12), GridItem(.flexible(minimum: 0), spacing: 12)],
                           alignment: .leading, spacing: 16) {
                     ForEach(isExpanded ? shelf.videos : Array(shelf.videos.prefix(4))) { video in
                         ChannelShelfVideoCard(video: video)
@@ -631,27 +651,14 @@ struct ChannelShelfVideoCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Group {
-                if let url = video.thumbnailURL {
-                    LazyImage(url: url) { state in
-                        if let image = state.image {
-                            image.resizable().scaledToFill()
-                        } else {
-                            Color(.secondarySystemBackground)
-                        }
-                    }
-                } else {
-                    Color(.secondarySystemBackground)
-                }
-            }
-            .aspectRatio(16 / 9, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            ChannelAspectImage(url: video.thumbnailURL, aspectRatio: 16 / 9)
 
             Text(video.title)
                 .font(.subheadline)
                 .fontWeight(.medium)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
                 .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
             let meta = [video.viewCountText, video.timePostedText].compactMap { $0 }
             if !meta.isEmpty {
                 Text(meta.joined(separator: " · "))
