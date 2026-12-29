@@ -33,3 +33,4 @@ jobs:
       widget-profile-setting: STRIX_WIDGET_PROFILE
       prepare: .github/testflight/prepare.sh
       concurrency-group: strix-testflight-upload
+    secrets: inherit
