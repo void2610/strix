@@ -74,6 +74,8 @@ final class ChannelViewModel {
     /// 読み込み済みの同じチャンネルなら何もしない（詳細から戻ってもタブと位置を保つ）。
     func load(channelId: String) async {
         guard loadedChannelId != channelId else { return }
+        // 前回の失敗が残らないように、読み直す前に消す
+        error = nil
         isLoading = true
         defer { isLoading = false }
         do {
@@ -245,9 +247,27 @@ final class ChannelViewModel {
         return current + page.filter { seen.insert($0.playlistId).inserted }
     }
 
-    private static func mergedShelves(_ current: [ChannelShelf], _ page: [ChannelShelf]) -> [ChannelShelf] {
-        var seen = Set(current.map(\.id))
-        return current + page.filter { seen.insert($0.id).inserted }
+    /// 続きの棚を足す。棚の ID はページごとに 0 から数え直すため重なりうるので、
+    /// 同じ中身の棚だけを除き、ID が重なる別の棚は ID を付け替えて残す。
+    static func mergedShelves(_ current: [ChannelShelf], _ page: [ChannelShelf]) -> [ChannelShelf] {
+        func signature(_ shelf: ChannelShelf) -> String {
+            ([shelf.title] + shelf.videos.map(\.videoId) + shelf.shorts.map(\.videoId)
+                + shelf.playlists.map(\.playlistId) + shelf.posts.map(\.id)
+                + shelf.channels.map(\.channelId)).joined(separator: "|")
+        }
+        var signatures = Set(current.map(signature))
+        var ids = Set(current.map(\.id))
+        var result = current
+        for var shelf in page where signatures.insert(signature(shelf)).inserted {
+            if ids.contains(shelf.id) {
+                var suffix = 2
+                while ids.contains("\(shelf.id)-\(suffix)") { suffix += 1 }
+                shelf.id = "\(shelf.id)-\(suffix)"
+            }
+            ids.insert(shelf.id)
+            result.append(shelf)
+        }
+        return result
     }
 
     private static func mergedPosts(_ current: [ChannelPostItem], _ page: [ChannelPostItem]) -> [ChannelPostItem] {
@@ -575,27 +595,27 @@ struct ChannelView: View {
     }
 
     private func sortChips(tab: ChannelTab, options: [ChannelSortOption]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(options) { option in
-                    Button {
-                        Task { await vm.sort(tab: tab, option: option) }
-                    } label: {
-                        Text(option.title)
-                            .font(.subheadline)
-                            .fontWeight(option.selected ? .semibold : .regular)
-                            .foregroundStyle(option.selected ? Color(.systemBackground) : Color.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(option.selected ? Color.primary : Color(.secondarySystemBackground), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("channel.sort.\(tab.rawValue).\(option.title)")
+        // 横スクロールにするとタブの横スワイプと取り合うため、横に並べるだけにする
+        HStack(spacing: 8) {
+            ForEach(options) { option in
+                Button {
+                    Task { await vm.sort(tab: tab, option: option) }
+                } label: {
+                    Text(option.title)
+                        .font(.subheadline)
+                        .fontWeight(option.selected ? .semibold : .regular)
+                        .foregroundStyle(option.selected ? Color(.systemBackground) : Color.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(option.selected ? Color.primary : Color(.secondarySystemBackground), in: Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("channel.sort.\(tab.rawValue).\(option.title)")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder

@@ -639,3 +639,46 @@ actor AsyncGate {
         waiters = []
     }
 }
+
+// MARK: - 差し戻し対応（G4・G5）
+
+@MainActor
+struct ChannelPageFix2Tests {
+    /// G4: load に失敗したあと開き直して成功したらエラーが消える
+    @Test func loadErrorClearedOnRetry() async {
+        var calls = 0
+        let client = ContentClient.mock(
+            fetchChannel: { _ in
+                calls += 1
+                if calls == 1 { throw URLError(.notConnectedToInternet) }
+                return ChannelInfo(channelId: "UC123", name: "テスト", handle: "@test",
+                                   subscriberCount: nil, videoCount: nil, avatarURL: nil, bannerURL: nil,
+                                   availableTabs: [ChannelTabInfo(tab: .home, params: nil)])
+            },
+            fetchChannelTabContent: { _, _, _ in ChannelTabContent() }
+        )
+        let vm = ChannelViewModel(contentClient: client)
+        await vm.load(channelId: "UC123")
+        #expect(vm.error != nil)
+        await vm.load(channelId: "UC123")
+        #expect(vm.error == nil)
+        #expect(vm.channelInfo?.name == "テスト")
+    }
+
+    /// G5: 続きの棚の ID が重なっても別の棚は残り、同じ中身だけ除く
+    @Test func mergedShelvesKeepsDifferentShelfWithSameId() {
+        let current = [ChannelShelf(id: "shelf-0-動画", title: "動画",
+                                    videos: [VideoItem(videoId: "v1", title: "動画1")])]
+        let page = [
+            ChannelShelf(id: "shelf-0-動画", title: "動画",
+                         videos: [VideoItem(videoId: "v1", title: "動画1")]),
+            ChannelShelf(id: "shelf-0-おすすめ", title: "おすすめ",
+                         videos: [VideoItem(videoId: "v2", title: "動画2")]),
+            ChannelShelf(id: "shelf-0-動画", title: "別の動画",
+                         videos: [VideoItem(videoId: "v3", title: "動画3")])
+        ]
+        let merged = ChannelViewModel.mergedShelves(current, page)
+        #expect(merged.map(\.title) == ["動画", "おすすめ", "別の動画"])
+        #expect(Set(merged.map(\.id)).count == merged.count)
+    }
+}

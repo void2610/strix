@@ -199,7 +199,7 @@ enum ChannelShelfDestination {
 
 /// ホームタブの棚
 struct ChannelShelf: Identifiable {
-    let id: String
+    var id: String
     let title: String
     var videos: [VideoItem] = []
     var shorts: [VideoItem] = []

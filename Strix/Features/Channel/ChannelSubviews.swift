@@ -235,6 +235,7 @@ struct ChannelAboutSheet: View {
 /// チャンネル内検索ページ。シートではなくナビゲーションで進み、結果と検索語は vm に残す。
 struct ChannelSearchView: View {
     @Bindable var vm: ChannelViewModel
+    @FocusState private var isFieldFocused: Bool
     @Environment(PlayerCoordinator.self) private var playerCoordinator
 
     var body: some View {
@@ -279,12 +280,13 @@ struct ChannelSearchView: View {
         }
         .navigationTitle("チャンネル内検索")
         .navigationBarTitleDisplayMode(.inline)
-        // .searchable はキャンセルで検索語が消えるため、vm に残る入力欄を置く
-        .safeAreaInset(edge: .bottom) {
+        // .searchable はキャンセルで検索語が消えるため、vm に残る入力欄を上に置く
+        .safeAreaInset(edge: .top) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                 TextField("チャンネル内を検索", text: $vm.searchQueryText)
+                    .focused($isFieldFocused)
                     .submitLabel(.search)
                     .onSubmit { Task { await vm.search(query: vm.searchQueryText) } }
                     .accessibilityIdentifier("channel.searchField")
@@ -302,7 +304,12 @@ struct ChannelSearchView: View {
             .padding(.vertical, 10)
             .background(Color(.secondarySystemBackground), in: Capsule())
             .padding(.horizontal, 16)
-            .padding(.bottom, 8)
+            .padding(.vertical, 8)
+            .background(Color(.systemBackground))
+        }
+        .onAppear {
+            // 結果が残っているときはキーボードを出さない
+            if vm.searchQueryText.isEmpty { isFieldFocused = true }
         }
     }
 }
@@ -454,14 +461,12 @@ struct ChannelPostView: View {
                     .textSelection(.enabled)
             }
             if post.imageURLs.count > 1 {
-                // 複数画像は横に並べ、枚数も出す
+                // 複数画像は2列に並べ、枚数も出す（横スクロールはタブの横スワイプと取り合うため）
                 VStack(alignment: .leading, spacing: 4) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 8) {
-                            ForEach(post.imageURLs, id: \.self) { url in
-                                postImage(url)
-                                    .frame(width: 260, height: 260)
-                            }
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        ForEach(post.imageURLs, id: \.self) { url in
+                            postImage(url)
+                                .aspectRatio(1, contentMode: .fit)
                         }
                     }
                     Text("\(post.imageURLs.count)枚の画像")
@@ -469,7 +474,17 @@ struct ChannelPostView: View {
                         .foregroundStyle(.secondary)
                 }
             } else if let imageURL = post.imageURL {
-                postImage(imageURL)
+                // 1枚は切らずに全体を見せ、読み込み中は正方形の仮枠を置く
+                LazyImage(url: imageURL) { state in
+                    if let image = state.image {
+                        image.resizable().scaledToFit()
+                    } else {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color(.secondarySystemBackground))
+                            .aspectRatio(1, contentMode: .fit)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
             }
             if let likeCount = post.likeCountText {
                 Label(likeCount, systemImage: "hand.thumbsup")
