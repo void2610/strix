@@ -159,7 +159,7 @@ extension ContentClient {
         let thumbnailURL = ContentClient.imageURL(from: thumbSrcs?.last?["url"] as? String)
 
         // チャンネル名・チャンネルID: lockupMetadataViewModel 内を再帰探索
-        let (channelName, channelId) = extractChannelInfo(from: lmvm as Any)
+        var (channelName, channelId) = extractChannelInfo(from: lmvm as Any)
 
         // チャンネルアバター: 複数パスから探索
         var channelAvatarURL: URL? = nil
@@ -190,6 +190,25 @@ extension ContentClient {
         // フィードバックトークン
         let tokens = extractFeedbackTokens(from: lvm)
 
+        // 視聴回数・投稿日時: metadataRows の最終行が [視聴回数, 日時] の形
+        var viewCountText: String?
+        var timePostedText: String?
+        if !isPlaylist,
+           let cmvm = (lmvm?["metadata"] as? [String: Any])?["contentMetadataViewModel"] as? [String: Any],
+           let rows = cmvm["metadataRows"] as? [[String: Any]],
+           let lastRow = rows.last,
+           let parts = lastRow["metadataParts"] as? [[String: Any]], parts.count >= 2 {
+            let texts = parts.compactMap { ($0["text"] as? [String: Any])?["content"] as? String }
+            if texts.count >= 2 {
+                // チャンネルページでは最終行が視聴回数・日時で、チャンネル名として拾われることがある
+                if texts[0] == channelName, channelId == nil { channelName = nil }
+                if texts[0] != channelName {
+                    viewCountText = texts[0]
+                    timePostedText = texts[1]
+                }
+            }
+        }
+
         return VideoItem(
             videoId: contentId,
             title: title,
@@ -197,8 +216,8 @@ extension ContentClient {
             channelName: channelName,
             thumbnailURL: thumbnailURL,
             channelAvatarURL: channelAvatarURL,
-            viewCountText: nil,
-            timePostedText: nil,
+            viewCountText: viewCountText,
+            timePostedText: timePostedText,
             playlistId: isPlaylist ? contentId : nil,
             feedbackTokens: tokens
         )
