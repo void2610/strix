@@ -39,12 +39,11 @@ struct CustomPlayerView: View {
     @State private var controller = PlayerOverlayController()
     @State private var pipManager = PlayerPiPController()
     private let settings = AppSettings.shared
-    @State private var currentTime: Double = 0
-    @State private var duration: Double = 0
-    @State private var isPlaying: Bool = false
-    @State private var isBuffering: Bool = false
-    /// スクラブ中にユーザーが触っている位置（時刻表示用、nil なら currentTime を表示）
-    @State private var scrubPreviewTime: Double? = nil
+    /// 再生位置など 0.25 秒ごとに変わる状態。CustomPlayerView 本体では読まず、
+    /// 下部バー・中央ボタン・バッファ表示の子ビューだけが読む。
+    /// 本体で読むと更新のたびに body 全体（⋯ メニュー含む）が作り直され、
+    /// 開いているメニューの項目タップが取り消されて効かなくなる
+    @State private var clock = PlayerPlaybackClock()
     /// ダブルタップスキップの波紋エフェクト
     @State private var skipRipple: SkipRipple? = nil
 
@@ -118,13 +117,7 @@ struct CustomPlayerView: View {
                 .allowsHitTesting(controller.isVisible)
 
             // MARK: バッファリング表示
-            if isBuffering {
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .scaleEffect(1.3)
-                    .allowsHitTesting(false)
-            }
+            PlayerBufferingIndicator(clock: clock)
 
             // MARK: システム音量制御用の非表示 MPVolumeView
             // 右側の縦ドラッグ中だけ置く（常に置くと物理ボタンの標準音量 HUD が出なくなる）
@@ -400,8 +393,20 @@ struct CustomPlayerView: View {
     private var overlay: some View {
         ZStack {
             topBar
-            centerControls
-            bottomBar
+            PlayerCenterControls(
+                vm: vm,
+                clock: clock,
+                controller: controller,
+                settings: settings,
+                onTogglePlay: { togglePlay() },
+                onSkipRipple: { side, amount in triggerRipple(side: side, amount: amount) }
+            )
+            PlayerBottomBar(
+                vm: vm,
+                clock: clock,
+                controller: controller,
+                onShowChapters: onShowChapters
+            )
         }
     }
 
@@ -486,314 +491,76 @@ struct CustomPlayerView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: 中央コントロール
-
-    private var centerControls: some View {
-        let skipSec = settings.skipIntervalSeconds
-        return HStack(spacing: 36) {
-            if !vm.playlistQueue.isEmpty {
-                // プレイリスト再生時: 前トラック
-                playerIconButton(
-                    system: "backward.end.fill",
-                    size: 28,
-                    disabled: vm.playlistIndex == 0
-                ) {
-                    vm.playPrevious()
-                    controller.bumpFade()
-                }
-            } else {
-                // 通常再生時: 設定秒数戻る
-                playerIconButton(system: "gobackward.\(skipSec)", size: 30) {
-                    vm.skip(by: -Double(skipSec))
-                    triggerRipple(side: .left, amount: skipSec)
-                    controller.bumpFade()
-                }
-            }
-
-            // 再生/停止（アイコン 40pt のまま、当たり判定 88×88pt）
-            Button {
-                togglePlay()
-                controller.bumpFade()
-            } label: {
-                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 40, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 88, height: 88)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("player.playPauseButton")
-
-            if !vm.playlistQueue.isEmpty {
-                playerIconButton(
-                    system: "forward.end.fill",
-                    size: 28,
-                    disabled: vm.playlistIndex + 1 >= vm.playlistQueue.count
-                ) {
-                    vm.playNext()
-                    controller.bumpFade()
-                }
-                .accessibilityIdentifier("player.nextButton")
-            } else {
-                playerIconButton(system: "goforward.\(skipSec)", size: 30) {
-                    vm.skip(by: Double(skipSec))
-                    triggerRipple(side: .right, amount: skipSec)
-                    controller.bumpFade()
-                }
-            }
-        }
-    }
-
-    private func playerIconButton(
-        system: String,
-        size: CGFloat,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: system)
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(disabled ? Color.white.opacity(0.35) : .white)
-                .frame(width: 72, height: 72)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-    }
-
-    // MARK: 下部バー
-
-    private var bottomBar: some View {
-        VStack {
-            Spacer()
-            VStack(alignment: .leading, spacing: 2) {
-                // スクラブ中はプレビュー側にチャプター名を出す
-                if !controller.isScrubbing, let chapter = VideoChapter.current(in: vm.chapters, at: displayedTime) {
-                    Button {
-                        onShowChapters?()
-                        controller.bumpFade()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(chapter.title)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                HStack(spacing: 10) {
-                    Text(PlaybackTimeFormatter.string(from: displayedTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 40, alignment: .leading)
-
-                    PlayerSeekBar(
-                        // プレビュー優先で渡すことで、ドラッグ中もシーク完了待ちの間も同じ値で進捗を描画する
-                        currentTime: displayedTime,
-                        duration: duration,
-                        onScrub: { t in
-                            scrubPreviewTime = t
-                        },
-                        onSeek: { t in
-                            guard let player else { return }
-                            let target = CMTime(seconds: t, preferredTimescale: 600)
-                            // completionHandler でシーク完了を待ってからプレビューと isScrubbing を解除することで、
-                            // PeriodicTimeObserver の currentTime が追いつく前に「元の位置に戻る」ちらつきを防ぐ
-                            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                                Task { @MainActor in
-                                    currentTime = t
-                                    scrubPreviewTime = nil
-                                    controller.isScrubbing = false
-                                    controller.bumpFade()
-                                }
-                            }
-                        },
-                        chapters: vm.chapters,
-                        storyboard: vm.videoInfo?.storyboard
-                    )
-
-                    Text(PlaybackTimeFormatter.string(from: max(duration, 0)))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 40, alignment: .trailing)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
-            .padding(.top, 20)
-            .background(
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.55)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .allowsHitTesting(false)
-            )
-        }
-    }
-
     // MARK: 設定メニュー
 
+    /// ⋯ メニュー。開いている間はオーバーレイを消さず、閉じたら通常の
+    /// フェードに戻す（開閉は PlayerSettingsMenuButton が知らせる）
     private var settingsMenu: some View {
-        Menu {
-            // 画質（音声のみ・保存済み・非 HLS では非表示）
-            if vm.canSelectVideoQuality {
-                qualityMenu
-            }
-
-            // ループ
-            Toggle(isOn: loopingBinding) {
-                Label("ループ再生", systemImage: "repeat")
-            }
-
-            // 自動再生
-            Toggle(isOn: autoPlayNextBinding) {
-                Label("自動再生", systemImage: "forward.end.fill")
-            }
-
-            // 音声のみ
-            Toggle(isOn: audioOnlyBinding) {
-                Label("音声のみ", systemImage: vm.isAudioOnly ? "speaker.wave.2.fill" : "video.fill")
-            }
-            .accessibilityIdentifier("player.audioOnlyToggle")
-
-            // 自動 PiP（音声のみモードでは非表示）
-            if !vm.isAudioOnly {
-                Toggle(isOn: autoPiPBinding) {
-                    Label("自動 PiP", systemImage: "pip.enter")
-                }
-            }
-
-            Divider()
-
-            // ダウンロード（状態に応じてラベルを出し分ける）
-            downloadMenuItem
-
-            // 共有
-            if let url = URL(string: "https://youtu.be/\(videoID)") {
-                ShareLink(item: url) {
-                    Label("共有", systemImage: "square.and.arrow.up")
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityIdentifier("player.settingsMenu")
-        // Menu を開いている間はオーバーレイを消したくない（Menu を開いた瞬間に親が消えると Menu も閉じる）
-        // SwiftUI Menu は開閉フックがないので、Picker/Toggle/Button 各アクションで bumpFade を呼ぶ
-    }
-
-    /// 再生中の動画だけ画質を切り替えるサブメニュー（設定の既定画質は変更しない）。
-    private var qualityMenu: some View {
-        Menu {
-            Button {
-                vm.selectVideoQuality(.auto)
-                controller.bumpFade()
-            } label: {
-                if vm.appliedVideoQuality == .auto {
-                    Label("自動", systemImage: "checkmark")
-                } else {
-                    Text("自動")
-                }
-            }
-            .accessibilityIdentifier("player.quality.auto")
-
-            ForEach(vm.availableVideoQualities) { quality in
-                Button {
+        PlayerSettingsMenuButton(
+            state: settingsMenuState,
+            actions: PlayerSettingsMenuActions(
+                selectVideoQuality: { quality in
                     vm.selectVideoQuality(quality)
                     controller.bumpFade()
-                } label: {
-                    if vm.appliedVideoQuality == quality {
-                        Label(quality.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(quality.displayName)
-                    }
-                }
-                .accessibilityIdentifier("player.quality.\(quality.accessibilitySuffix)")
-            }
-        } label: {
-            Label("画質（\(vm.appliedVideoQuality.displayName)）", systemImage: "slider.horizontal.3")
-        }
-        .accessibilityIdentifier("player.qualityMenu")
-    }
-
-    /// 再生中の動画をオフライン保存するメニュー項目。状態に応じて出し分ける。
-    @ViewBuilder
-    private var downloadMenuItem: some View {
-        if let video = vm.currentVideoItem {
-            let record = DownloadManager.record(for: video.videoId, in: modelContext)
-            if let record, DownloadManager.isPlayableOffline(record) {
-                Label("ダウンロード済み", systemImage: "arrow.down.circle.fill")
-            } else if DownloadManager.shared.isDownloading(video.videoId) || record?.state == .downloading {
-                Label("ダウンロード中…", systemImage: "arrow.down.circle.dotted")
-            } else {
-                Button {
-                    DownloadManager.shared.startDownload(video: video, modelContext: modelContext)
+                },
+                toggleLoop: {
+                    vm.toggleLoop()
                     controller.bumpFade()
-                } label: {
-                    Label("ダウンロード", systemImage: "arrow.down.circle")
+                },
+                toggleAutoPlayNext: {
+                    vm.toggleAutoPlayNext()
+                    controller.bumpFade()
+                },
+                toggleAudioOnly: {
+                    vm.toggleAudioOnly()
+                    controller.bumpFade()
+                },
+                toggleAutoPiP: {
+                    pipManager.isAutoPiPEnabled.toggle()
+                    controller.bumpFade()
+                },
+                download: {
+                    if let video = vm.currentVideoItem {
+                        DownloadManager.shared.startDownload(video: video, modelContext: modelContext)
+                    }
+                    controller.bumpFade()
                 }
-            }
+            ),
+            onMenuOpened: { controller.settingsMenuOpened() },
+            onMenuClosed: { controller.settingsMenuClosed() }
+        )
+        .frame(width: 44, height: 44)
+    }
+
+    /// ⋯ メニューの表示内容。変わったときだけメニューが作り直される
+    private var settingsMenuState: PlayerSettingsMenuState {
+        PlayerSettingsMenuState(
+            canSelectVideoQuality: vm.canSelectVideoQuality,
+            appliedVideoQuality: vm.appliedVideoQuality,
+            availableVideoQualities: vm.availableVideoQualities,
+            isLooping: vm.isLooping,
+            autoPlayNext: vm.autoPlayNext,
+            isAudioOnly: vm.isAudioOnly,
+            isAutoPiPEnabled: pipManager.isAutoPiPEnabled,
+            downloadState: downloadMenuState,
+            shareURL: URL(string: "https://youtu.be/\(videoID)")
+        )
+    }
+
+    /// ダウンロード項目の状態（ダウンロード済み・中・可能・非表示）
+    private var downloadMenuState: PlayerSettingsMenuState.DownloadState {
+        guard let video = vm.currentVideoItem else { return .hidden }
+        let record = DownloadManager.record(for: video.videoId, in: modelContext)
+        if let record, DownloadManager.isPlayableOffline(record) {
+            return .downloaded
         }
-    }
-
-    // MARK: - ViewModel バインディング
-
-    private var loopingBinding: Binding<Bool> {
-        Binding(
-            get: { vm.isLooping },
-            set: { _ in
-                vm.toggleLoop()
-                controller.bumpFade()
-            }
-        )
-    }
-
-    private var autoPlayNextBinding: Binding<Bool> {
-        Binding(
-            get: { vm.autoPlayNext },
-            set: { _ in
-                vm.toggleAutoPlayNext()
-                controller.bumpFade()
-            }
-        )
-    }
-
-    private var autoPiPBinding: Binding<Bool> {
-        Binding(
-            get: { pipManager.isAutoPiPEnabled },
-            set: {
-                pipManager.isAutoPiPEnabled = $0
-                controller.bumpFade()
-            }
-        )
-    }
-
-    private var audioOnlyBinding: Binding<Bool> {
-        Binding(
-            get: { vm.isAudioOnly },
-            set: { _ in
-                vm.toggleAudioOnly()
-                controller.bumpFade()
-            }
-        )
+        if DownloadManager.shared.isDownloading(video.videoId) || record?.state == .downloading {
+            return .downloading
+        }
+        return .downloadable
     }
 
     // MARK: - ヘルパー
-
-    /// 時刻表示に使う値（スクラブ中はプレビュー位置）
-    private var displayedTime: Double {
-        scrubPreviewTime ?? currentTime
-    }
 
     private func togglePlay() {
         guard let player else { return }
@@ -831,12 +598,12 @@ struct CustomPlayerView: View {
                 // スクラブ中は currentTime を更新しない（つまみのちらつき防止）
                 guard !controller.isScrubbing else { return }
                 if time.isNumeric {
-                    currentTime = time.seconds
+                    clock.currentTime = time.seconds
                 }
                 if let d = player.currentItem?.duration, d.isNumeric, d.seconds > 0 {
-                    duration = d.seconds
+                    clock.duration = d.seconds
                 }
-                isPlaying = player.rate > 0
+                clock.isPlaying = player.rate > 0
             }
         }
 
@@ -847,7 +614,7 @@ struct CustomPlayerView: View {
             queue: .main
         ) { _ in
             Task { @MainActor in
-                isPlaying = player.rate > 0
+                clock.isPlaying = player.rate > 0
             }
         }
 
@@ -856,17 +623,17 @@ struct CustomPlayerView: View {
             itemBufferObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { item, _ in
                 Task { @MainActor in
                     // 再生中かつ「追いつけない」時のみバッファ表示
-                    isBuffering = !item.isPlaybackLikelyToKeepUp && (vm.player?.rate ?? 0) > 0
+                    clock.isBuffering = !item.isPlaybackLikelyToKeepUp && (vm.player?.rate ?? 0) > 0
                 }
             }
         }
 
         // 初期値
-        isPlaying = player.rate > 0
+        clock.isPlaying = player.rate > 0
         if let d = player.currentItem?.duration, d.isNumeric {
-            duration = d.seconds
+            clock.duration = d.seconds
         }
-        currentTime = player.currentTime().seconds
+        clock.currentTime = player.currentTime().seconds
     }
 
     private func removeObservers() {
@@ -880,5 +647,187 @@ struct CustomPlayerView: View {
         rateObserverToken = nil
         itemBufferObservation?.invalidate()
         itemBufferObservation = nil
+    }
+}
+
+// MARK: - 再生位置で更新される子ビュー
+
+/// バッファリング表示。clock だけを読むので、更新が親や ⋯ メニューへ広がらない
+private struct PlayerBufferingIndicator: View {
+    var clock: PlayerPlaybackClock
+
+    var body: some View {
+        if clock.isBuffering {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(.white)
+                .scaleEffect(1.3)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 中央コントロール（前・再生/停止・次）。再生中かどうかは clock から読む
+private struct PlayerCenterControls: View {
+    var vm: PlayerViewModel
+    var clock: PlayerPlaybackClock
+    var controller: PlayerOverlayController
+    var settings: AppSettings
+    var onTogglePlay: () -> Void
+    var onSkipRipple: (SkipSide, Int) -> Void
+
+    var body: some View {
+        let skipSec = settings.skipIntervalSeconds
+        return HStack(spacing: 36) {
+            if !vm.playlistQueue.isEmpty {
+                // プレイリスト再生時: 前トラック
+                playerIconButton(
+                    system: "backward.end.fill",
+                    size: 28,
+                    disabled: vm.playlistIndex == 0
+                ) {
+                    vm.playPrevious()
+                    controller.bumpFade()
+                }
+            } else {
+                // 通常再生時: 設定秒数戻る
+                playerIconButton(system: "gobackward.\(skipSec)", size: 30) {
+                    vm.skip(by: -Double(skipSec))
+                    onSkipRipple(.left, skipSec)
+                    controller.bumpFade()
+                }
+            }
+
+            // 再生/停止（アイコン 40pt のまま、当たり判定 88×88pt）
+            Button {
+                onTogglePlay()
+                controller.bumpFade()
+            } label: {
+                Image(systemName: clock.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 88, height: 88)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("player.playPauseButton")
+
+            if !vm.playlistQueue.isEmpty {
+                playerIconButton(
+                    system: "forward.end.fill",
+                    size: 28,
+                    disabled: vm.playlistIndex + 1 >= vm.playlistQueue.count
+                ) {
+                    vm.playNext()
+                    controller.bumpFade()
+                }
+                .accessibilityIdentifier("player.nextButton")
+            } else {
+                playerIconButton(system: "goforward.\(skipSec)", size: 30) {
+                    vm.skip(by: Double(skipSec))
+                    onSkipRipple(.right, skipSec)
+                    controller.bumpFade()
+                }
+            }
+        }
+    }
+
+    private func playerIconButton(
+        system: String,
+        size: CGFloat,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: system)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(disabled ? Color.white.opacity(0.35) : .white)
+                .frame(width: 72, height: 72)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+}
+
+/// 下部バー（チャプター名・時刻・シークバー）。再生位置は clock から読む
+private struct PlayerBottomBar: View {
+    var vm: PlayerViewModel
+    var clock: PlayerPlaybackClock
+    var controller: PlayerOverlayController
+    var onShowChapters: (() -> Void)?
+
+    var body: some View {
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 2) {
+                // スクラブ中はプレビュー側にチャプター名を出す
+                if !controller.isScrubbing, let chapter = VideoChapter.current(in: vm.chapters, at: clock.displayedTime) {
+                    Button {
+                        onShowChapters?()
+                        controller.bumpFade()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(chapter.title)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                HStack(spacing: 10) {
+                    Text(PlaybackTimeFormatter.string(from: clock.displayedTime))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 40, alignment: .leading)
+
+                    PlayerSeekBar(
+                        // プレビュー優先で渡すことで、ドラッグ中もシーク完了待ちの間も同じ値で進捗を描画する
+                        currentTime: clock.displayedTime,
+                        duration: clock.duration,
+                        onScrub: { t in
+                            clock.scrubPreviewTime = t
+                        },
+                        onSeek: { t in
+                            guard let player = vm.player else { return }
+                            let target = CMTime(seconds: t, preferredTimescale: 600)
+                            // completionHandler でシーク完了を待ってからプレビューと isScrubbing を解除することで、
+                            // PeriodicTimeObserver の currentTime が追いつく前に「元の位置に戻る」ちらつきを防ぐ
+                            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                                Task { @MainActor in
+                                    clock.currentTime = t
+                                    clock.scrubPreviewTime = nil
+                                    controller.isScrubbing = false
+                                    controller.bumpFade()
+                                }
+                            }
+                        },
+                        chapters: vm.chapters,
+                        storyboard: vm.videoInfo?.storyboard
+                    )
+
+                    Text(PlaybackTimeFormatter.string(from: max(clock.duration, 0)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 40, alignment: .trailing)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            .padding(.top, 20)
+            .background(
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.55)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            )
+        }
     }
 }
