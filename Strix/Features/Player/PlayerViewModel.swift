@@ -77,7 +77,7 @@ final class PlayerViewModel {
     private(set) var hlsMasterPlaylist: HLSMasterPlaylist?
     /// 現在のアイテム種別（マスター再取得後に差し替えてよいかの判定に使う）
     private(set) var currentItemKind: PlaybackItemKind = .standard
-    /// 現在再生中の動画で指定している画質（再生中のメニュー変更はこの動画のみに効き、既定画質設定は書き換えない）
+    /// 現在再生中の動画で指定している画質（メニューで選ぶと既定画質設定にも保存され、次の動画にも効く）
     private(set) var selectedVideoQuality: VideoQuality = .auto
     /// フォールバック解決後に実際に適用されている画質（自動時は `.auto`）
     private(set) var appliedVideoQuality: VideoQuality = .auto
@@ -599,13 +599,15 @@ final class PlayerViewModel {
         }
     }
 
-    /// 再生中の動画だけ画質を切り替える（設定画面の既定画質は書き換えない）。
+    /// 画質を切り替え、設定画面の既定画質にも保存して次の動画にも効かせる。
+    /// 音声のみ・保存済み・非 HLS ではメニューが出ないため、ここでは何も変えず選択を保つ。
     func selectVideoQuality(_ quality: VideoQuality) {
         guard !isAudioOnly,
               let info = videoInfo,
               Self.isHLSURL(info.streamURL),
               player != nil else { return }
         selectedVideoQuality = quality
+        settings.defaultVideoQuality = quality
         hasFallenBackFromFixedQuality = false
         if hlsMasterPlaylist == nil {
             let expectedVideoID = loadedVideoID
@@ -848,7 +850,7 @@ final class PlayerViewModel {
 
     /// AVPlayerItem の失敗時のハンドリング。
     /// - 音声専用プレイリスト失敗: 1 回だけ通常 HLS（低ビットレート上限）へ戻す
-    /// - 固定画質アイテム失敗: 自動画質（通常 HLS）へ戻して再生を続け、メニュー表示も自動へ合わせる
+    /// - 固定画質アイテム失敗: 自動画質（通常 HLS）へ戻して再生を続け、メニュー表示も自動へ合わせる（既定画質は書き換えず、次の動画では固定画質に戻る）
     /// - それ以外・フォールバック後の再失敗: `itemStatus == .failed` のときだけ `streamError` を設定して再生を止める
     func handleItemFailure(
         _ error: Error?,

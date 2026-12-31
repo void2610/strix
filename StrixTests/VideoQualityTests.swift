@@ -151,7 +151,7 @@ struct PlayerViewModelVideoQualityTests {
         """)
     }
 
-    @Test func autoQualityUsesDirectStreamURLAndMenuSwitchDoesNotMutateDefaultSetting() async throws {
+    @Test func autoQualityUsesDirectStreamURLAndMenuSwitchPersistsAsDefault() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
@@ -178,16 +178,61 @@ struct PlayerViewModelVideoQualityTests {
         #expect((vm.player?.currentItem?.asset as? AVURLAsset)?.url == masterURL)
         #expect(vm.canSelectVideoQuality)
 
-        // メニューから 720p へ変更 → 再生中の動画だけ 720p 固定、設定の既定値は .auto のまま
+        // メニューから 720p へ変更 → 設定の既定画質も 720p になり、設定画面と食い違わない
         vm.selectVideoQuality(.p720)
         #expect(vm.appliedVideoQuality == .p720)
         #expect((vm.player?.currentItem?.asset as? AVURLAsset)?.url.scheme == HLSFilteredMasterLoader.scheme)
-        #expect(settings.defaultVideoQuality == .auto)
+        #expect(settings.defaultVideoQuality == .p720)
 
-        // 次の動画を開くと設定の既定画質（.auto）で開始する
+        // 次の動画も最後に選んだ 720p で開始する
         await vm.load(videoID: "vid2", modelContext: ctx)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(vm.appliedVideoQuality == .p720)
+    }
+
+    @Test func selectingAutoAfter144pDefaultAppliesToNextVideo() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.defaultVideoQuality = .p144
+
+        let masterURL = URL(string: "https://example.com/master.m3u8")!
+        let master = HLSMasterPlaylist(text: """
+        #EXTM3U
+        #EXT-X-MEDIA:URI="https://example.com/a234.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES
+        #EXT-X-STREAM-INF:BANDWIDTH=200000,CODECS="avc1.4D400C,mp4a.40.5",RESOLUTION=256x144,FRAME-RATE=24,AUDIO="234"
+        https://example.com/144.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.4D401F,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=24,AUDIO="234"
+        https://example.com/720.m3u8
+        """)
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { _ in
+                VideoInfo(streamURL: masterURL, title: "自動画質テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in master }
+        )
+        defer { vm.cleanup() }
+
+        let ctx = try makeInMemoryContext()
+        await vm.load(videoID: "vid144", modelContext: ctx)
+        #expect(vm.selectedVideoQuality == .p144)
+        #expect(vm.appliedVideoQuality == .p144)
+
+        // メニューで自動にしたら、設定の既定画質も自動になる
+        vm.selectVideoQuality(.auto)
         #expect(vm.selectedVideoQuality == .auto)
         #expect(vm.appliedVideoQuality == .auto)
+        #expect(settings.defaultVideoQuality == .auto)
+        #expect(vm.player?.currentItem?.preferredPeakBitRate == 0)
+
+        // 次の動画で 144p 固定に戻らない
+        await vm.load(videoID: "vidNext", modelContext: ctx)
+        #expect(vm.selectedVideoQuality == .auto)
+        #expect(vm.appliedVideoQuality == .auto)
+        #expect((vm.player?.currentItem?.asset as? AVURLAsset)?.url == masterURL)
+        #expect(vm.player?.currentItem?.preferredPeakBitRate == 0)
     }
 
     @Test func fixedQualityFailureFallsBackToAutoAndUpdatesMenuState() async throws {
@@ -221,7 +266,13 @@ struct PlayerViewModelVideoQualityTests {
         #expect(vm.selectedVideoQuality == .auto)
         #expect(vm.appliedVideoQuality == .auto)
         #expect((vm.player?.currentItem?.asset as? AVURLAsset)?.url == masterURL)
-        // 設定画面の既定値自体は書き換えない
+        // 一時的なフォールバックでは設定画面の既定値を書き換えない
+        #expect(settings.defaultVideoQuality == .p360)
+
+        // 次の動画では既定の 360p で開始し直す
+        await vm.load(videoID: "vidAfterFallback", modelContext: ctx)
+        #expect(vm.selectedVideoQuality == .p360)
+        #expect(vm.appliedVideoQuality == .p360)
         #expect(settings.defaultVideoQuality == .p360)
     }
 
@@ -274,6 +325,104 @@ struct PlayerViewModelVideoQualityTests {
         defer { vmAudio.cleanup() }
         await vmAudio.load(videoID: "audio", modelContext: ctx)
         #expect(!vmAudio.canSelectVideoQuality)
+    }
+
+    @Test func qualitySelectionSurvivesAudioOnlyLocalAndNonHLSVideos() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.defaultVideoQuality = .p720
+
+        let masterURL = URL(string: "https://example.com/master.m3u8")!
+        let progressiveURL = URL(string: "https://example.com/video.mp4")!
+        let fileURL = URL(fileURLWithPath: "/tmp/local-test.mp4")
+        let masterWithoutAudio = HLSMasterPlaylist(text: """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.4D401F,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=24
+        https://example.com/720.m3u8
+        """)
+        var masterToReturn = sampleMaster
+        let vm = PlayerViewModel(
+            youtubeClient: YouTubeClient(fetchVideo: { videoID in
+                let streamURL: URL
+                switch videoID {
+                case "mp4": streamURL = progressiveURL
+                case "local": streamURL = fileURL
+                default: streamURL = masterURL
+                }
+                return VideoInfo(streamURL: streamURL, title: "画質保持テスト", thumbnailURL: "", channelId: nil, channelName: nil, channelAvatarURL: nil)
+            }),
+            contentClient: .mock(),
+            settings: settings,
+            hlsMasterFetcher: { _, _ in masterToReturn }
+        )
+        defer { vm.cleanup() }
+        let ctx = try makeInMemoryContext()
+
+        await vm.load(videoID: "hls1", modelContext: ctx)
+        #expect(vm.appliedVideoQuality == .p720)
+
+        // 非 HLS ではメニューが出ず、選択は失われない
+        await vm.load(videoID: "mp4", modelContext: ctx)
+        #expect(!vm.canSelectVideoQuality)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(vm.appliedVideoQuality == .auto)
+        vm.selectVideoQuality(.auto)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(settings.defaultVideoQuality == .p720)
+
+        // 保存済みローカルでも同じ
+        await vm.load(videoID: "local", modelContext: ctx)
+        #expect(!vm.canSelectVideoQuality)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(vm.appliedVideoQuality == .auto)
+        vm.selectVideoQuality(.auto)
+        #expect(settings.defaultVideoQuality == .p720)
+
+        // 音声のみ（音声専用プレイリスト無しで上限付きフォールバック）でも選択は残る
+        masterToReturn = masterWithoutAudio
+        settings.isAudioOnly = true
+        await vm.load(videoID: "audio", modelContext: ctx)
+        #expect(!vm.canSelectVideoQuality)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(vm.appliedVideoQuality == .auto)
+        #expect(vm.player?.currentItem?.preferredPeakBitRate == 300_000)
+        vm.selectVideoQuality(.auto)
+        #expect(settings.defaultVideoQuality == .p720)
+
+        // 音声のみを解除すると 720p に戻り、ビットレート上限は残らない
+        vm.toggleAudioOnly()
+        #expect(!vm.isAudioOnly)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(vm.appliedVideoQuality == .p720)
+        #expect(vm.player?.currentItem?.preferredPeakBitRate == 0)
+
+        // 次の HLS 動画も 720p で開始する
+        masterToReturn = sampleMaster
+        await vm.load(videoID: "hls2", modelContext: ctx)
+        #expect(vm.selectedVideoQuality == .p720)
+        #expect(vm.appliedVideoQuality == .p720)
+    }
+
+    @Test func appSettingsInstancesSyncDefaultVideoQualityThroughDefaults() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let first = AppSettings(defaults: defaults)
+        first.defaultVideoQuality = .p144
+
+        let second = AppSettings(defaults: defaults)
+        #expect(second.defaultVideoQuality == .p144)
+
+        // 自動（rawValue 0）へ戻しても古い 144p に戻らない
+        first.defaultVideoQuality = .auto
+        #expect(defaults.integer(forKey: AppSettings.Keys.defaultVideoQuality) == VideoQuality.auto.rawValue)
+        second.syncFromDefaults()
+        #expect(second.defaultVideoQuality == .auto)
+        #expect(AppSettings(defaults: defaults).defaultVideoQuality == .auto)
+
+        second.defaultVideoQuality = .p360
+        first.syncFromDefaults()
+        #expect(first.defaultVideoQuality == .p360)
     }
 
     // MARK: R2: 固定画質切替後に currentTime == 0 で失敗しても切替前位置を維持
