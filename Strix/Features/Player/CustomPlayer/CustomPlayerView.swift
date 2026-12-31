@@ -692,7 +692,7 @@ struct CustomPlayerView: View {
         // SwiftUI Menu は開閉フックがないので、Picker/Toggle/Button 各アクションで bumpFade を呼ぶ
     }
 
-    /// 画質を切り替えるサブメニュー（選んだ画質は設定の既定画質にも保存され、次の動画にも効く）。
+    /// 再生中の動画だけ画質を切り替えるサブメニュー（設定の既定画質は変更しない）。
     private var qualityMenu: some View {
         Menu {
             Button {
