@@ -151,40 +151,39 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
         }
 
         private func apply(_ state: PlayerSettingsMenuState) {
-            guard let button, let actions else { return }
+            guard let button else { return }
             appliedState = state
-            button.menu = makeMenu(state: state, actions: actions, button: button)
+            button.menu = makeMenu(state: state, button: button)
         }
 
         private func makeMenu(
             state: PlayerSettingsMenuState,
-            actions: PlayerSettingsMenuActions,
             button: UIButton
         ) -> UIMenu {
             var children: [UIMenuElement] = []
 
             // 画質（音声のみ・保存済み・非 HLS では非表示）
             if state.canSelectVideoQuality {
-                children.append(qualityMenu(state: state, actions: actions))
+                children.append(qualityMenu(state: state))
             }
 
             children.append(toggleAction(
                 title: "ループ再生",
                 systemImage: "repeat",
                 isOn: state.isLooping,
-                handler: actions.toggleLoop
+                handler: { $0.toggleLoop() }
             ))
             children.append(toggleAction(
                 title: "自動再生",
                 systemImage: "forward.end.fill",
                 isOn: state.autoPlayNext,
-                handler: actions.toggleAutoPlayNext
+                handler: { $0.toggleAutoPlayNext() }
             ))
             let audioOnly = toggleAction(
                 title: "音声のみ",
                 systemImage: state.isAudioOnly ? "speaker.wave.2.fill" : "video.fill",
                 isOn: state.isAudioOnly,
-                handler: actions.toggleAudioOnly
+                handler: { $0.toggleAudioOnly() }
             )
             audioOnly.accessibilityIdentifier = "player.audioOnlyToggle"
             children.append(audioOnly)
@@ -195,7 +194,7 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
                     title: "自動 PiP",
                     systemImage: "pip.enter",
                     isOn: state.isAutoPiPEnabled,
-                    handler: actions.toggleAutoPiP
+                    handler: { $0.toggleAutoPiP() }
                 ))
             }
 
@@ -212,8 +211,8 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
                 bottomChildren.append(UIAction(
                     title: "ダウンロード",
                     image: UIImage(systemName: "arrow.down.circle")
-                ) { _ in
-                    actions.download()
+                ) { [weak self] _ in
+                    self?.actions?.download()
                 })
             }
             if let shareURL = state.shareURL {
@@ -221,7 +220,10 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
                     title: "共有",
                     image: UIImage(systemName: "square.and.arrow.up")
                 ) { [weak self] _ in
-                    self?.requestShare(url: shareURL)
+                    guard let self else { return }
+                    // 表示後に共有先が変わっていたら最新の URL を使う
+                    let url = self.pendingState?.shareURL ?? self.appliedState?.shareURL ?? shareURL
+                    self.requestShare(url: url)
                 })
             }
             if !bottomChildren.isEmpty {
@@ -233,15 +235,14 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
 
         /// 再生中の動画だけ画質を切り替えるサブメニュー（設定の既定画質は変更しない）。
         private func qualityMenu(
-            state: PlayerSettingsMenuState,
-            actions: PlayerSettingsMenuActions
+            state: PlayerSettingsMenuState
         ) -> UIMenu {
             var children: [UIMenuElement] = []
             let auto = UIAction(
                 title: VideoQuality.auto.displayName,
                 state: state.appliedVideoQuality == .auto ? .on : .off
-            ) { _ in
-                actions.selectVideoQuality(.auto)
+            ) { [weak self] _ in
+                self?.actions?.selectVideoQuality(.auto)
             }
             auto.accessibilityIdentifier = "player.quality.auto"
             children.append(auto)
@@ -249,8 +250,8 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
                 let action = UIAction(
                     title: quality.displayName,
                     state: state.appliedVideoQuality == quality ? .on : .off
-                ) { _ in
-                    actions.selectVideoQuality(quality)
+                ) { [weak self] _ in
+                    self?.actions?.selectVideoQuality(quality)
                 }
                 action.accessibilityIdentifier = "player.quality.\(quality.accessibilitySuffix)"
                 children.append(action)
@@ -264,18 +265,21 @@ struct PlayerSettingsMenuButton: UIViewRepresentable {
             return menu
         }
 
+        /// 項目の処理はメニューを作った時点ではなく、押した時点の最新の actions を使う。
+        /// 表示内容が同じまま actions だけ差し替わるとメニューは作り直されないため。
         private func toggleAction(
             title: String,
             systemImage: String,
             isOn: Bool,
-            handler: @escaping () -> Void
+            handler: @escaping (PlayerSettingsMenuActions) -> Void
         ) -> UIAction {
             UIAction(
                 title: title,
                 image: UIImage(systemName: systemImage),
                 state: isOn ? .on : .off
-            ) { _ in
-                handler()
+            ) { [weak self] _ in
+                guard let actions = self?.actions else { return }
+                handler(actions)
             }
         }
 
@@ -310,6 +314,8 @@ final class SettingsMenuUIButton: UIButton {
         willDisplayMenuFor configuration: UIContextMenuConfiguration,
         animator: UIContextMenuInteractionAnimating?
     ) {
+        // UIControl の同メソッドは NS_REQUIRES_SUPER（呼ばないと開閉が不安定になりうる）
+        super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
         coordinator?.menuWillDisplay()
     }
 
@@ -319,5 +325,6 @@ final class SettingsMenuUIButton: UIButton {
         animator: UIContextMenuInteractionAnimating?
     ) {
         coordinator?.menuWillEnd(animator: animator)
+        super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
     }
 }
