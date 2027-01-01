@@ -304,6 +304,37 @@ struct RichTextContentTests {
         #expect(RichTextView.upscaledImageURL(nested, targetPixelSize: CGSize(width: 64, height: 64)) == nested)
     }
 
+    /// 極端な絵文字寸法は既定の大きさへ落とし、表示サイズを有限に保つ
+    @Test func invalidLayoutSizeFallsBackToDefault() {
+        let font = UIFont.preferredFont(forTextStyle: .subheadline)
+        for (width, height) in [(1e308, 16.0), (0.0, 16.0), (-16.0, 16.0),
+                                (16.0, 1e308), (16.0, 0.0), (16.0, -16.0),
+                                (513.0, 16.0), (Double.infinity, 16.0)] {
+            let content = RichTextContent(attributed: [
+                "content": ":_emoji:",
+                "attachmentRuns": [attachmentRun(start: 0, length: 8, label: "emoji",
+                                                 width: width, height: height)]
+            ])
+            let attachment = content?.attachments.first
+            #expect(attachment != nil, "width=\(width) height=\(height)")
+            #expect(attachment?.layoutWidth == nil, "width=\(width) height=\(height)")
+            #expect(attachment?.layoutHeight == nil, "width=\(width) height=\(height)")
+            if let attachment {
+                let size = RichTextView.displaySize(for: attachment, font: font)
+                #expect(size.width.isFinite && size.width > 0)
+                #expect(size.height.isFinite && size.height > 0)
+            }
+        }
+        // 妥当な寸法はそのまま残る
+        let valid = RichTextContent(attributed: [
+            "content": ":_emoji:",
+            "attachmentRuns": [attachmentRun(start: 0, length: 8, label: "emoji",
+                                             width: 24, height: 12)]
+        ])
+        #expect(valid?.attachments.first?.layoutWidth == 24)
+        #expect(valid?.attachments.first?.layoutHeight == 12)
+    }
+
     /// 続きを読むの判定は本体と同じ属性付き文字列から1回で出す
     @Test func exceedsLineLimit() {
         let font = UIFont.preferredFont(forTextStyle: .subheadline)

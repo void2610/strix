@@ -279,12 +279,20 @@ struct RichTextContent: Equatable, Hashable {
         let properties = element["properties"] as? [String: Any]
         let layout = properties?["layoutProperties"] as? [String: Any]
         let label = (properties?["accessibilityProperties"] as? [String: Any])?["label"] as? String
+        // 極端な寸法は表示サイズを無限大にするため、妥当な範囲のときだけ使う
+        func validated(_ value: Double?) -> Double? {
+            guard let value, value.isFinite, value >= 1, value <= 512 else { return nil }
+            return value
+        }
+        let layoutWidth = validated(((layout?["width"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue)
+        let layoutHeight = validated(((layout?["height"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue)
+        let hasLayoutSize = layoutWidth != nil && layoutHeight != nil
         return Attachment(
             range: range,
             imageURL: best.url,
             label: label,
-            layoutWidth: ((layout?["width"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue,
-            layoutHeight: ((layout?["height"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue
+            layoutWidth: hasLayoutSize ? layoutWidth : nil,
+            layoutHeight: hasLayoutSize ? layoutHeight : nil
         )
     }
 }
