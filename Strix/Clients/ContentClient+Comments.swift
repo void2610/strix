@@ -218,9 +218,10 @@ extension ContentClient {
 
         guard let commentId = properties["commentId"] as? String else { return nil }
 
-        // コメント本文
-        let contentText = (properties["content"] as? [String: Any])?["content"] as? String ?? ""
-        guard !contentText.isEmpty else { return nil }
+        // コメント本文（リンクとカスタム絵文字を含む）
+        guard let contentDict = properties["content"] as? [String: Any],
+              let content = RichTextContent(attributed: contentDict),
+              !content.isEmpty else { return nil }
 
         // 著者名
         let authorName = author["displayName"] as? String ?? "不明"
@@ -241,7 +242,7 @@ extension ContentClient {
             id: commentId,
             authorName: authorName,
             authorAvatarURL: avatarURL,
-            contentText: contentText,
+            content: content,
             publishedTimeText: publishedTime,
             likeCountText: likeCountText,
             replyCount: replyCount

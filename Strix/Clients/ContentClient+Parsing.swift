@@ -300,8 +300,8 @@ extension ContentClient {
     }
 
     /// /next レスポンスから動画説明欄データ（説明文・視聴回数・投稿日）を抽出する。
-    static func extractVideoDescription(from json: Any) -> (description: String?, viewCount: String?, publishDate: String?) {
-        var description: String?
+    static func extractVideoDescription(from json: Any) -> (description: RichTextContent?, viewCount: String?, publishDate: String?) {
+        var description: RichTextContent?
         var viewCount: String?
         var publishDate: String?
 
@@ -320,9 +320,11 @@ extension ContentClient {
                             if let d = dateText { publishDate = d }
                         }
                         if let body = item["expandableVideoDescriptionBodyRenderer"] as? [String: Any] {
-                            let content = (body["attributedDescriptionBodyText"] as? [String: Any])?["content"] as? String
-                                ?? (body["descriptionBodyText"] as? [String: Any])?["content"] as? String
-                            if let c = content { description = c }
+                            let contentDict = body["attributedDescriptionBodyText"] as? [String: Any]
+                                ?? body["descriptionBodyText"] as? [String: Any]
+                            if let contentDict, let content = RichTextContent(attributed: contentDict) {
+                                description = content
+                            }
                         }
                     }
                     return
@@ -360,7 +362,9 @@ extension ContentClient {
             func findSecondary(in obj: Any) {
                 if let d = obj as? [String: Any] {
                     if let vsir = d["videoSecondaryInfoRenderer"] as? [String: Any] {
-                        description = (vsir["attributedDescription"] as? [String: Any])?["content"] as? String
+                        if let contentDict = vsir["attributedDescription"] as? [String: Any] {
+                            description = RichTextContent(attributed: contentDict)
+                        }
                         return
                     }
                     for (_, v) in d { findSecondary(in: v) }

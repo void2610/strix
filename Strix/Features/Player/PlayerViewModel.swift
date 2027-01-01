@@ -41,7 +41,7 @@ final class PlayerViewModel {
     /// /next API から取得したチャンネルオーナーのアバター URL
     var ownerAvatarURL: URL?
     /// 動画の説明欄データ
-    var videoDescription: String?
+    var videoDescription: RichTextContent?
     var viewCountText: String?
     var publishDateText: String?
     var chapters: [VideoChapter] = []
