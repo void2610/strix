@@ -116,7 +116,7 @@ struct RichTextContent: Equatable, Hashable {
         guard let start = (run["startIndex"] as? NSNumber)?.intValue,
               let length = (run["length"] as? NSNumber)?.intValue,
               start >= 0, length >= 0, start <= nsText.length else { return nil }
-        let end = min(start + length, nsText.length)
+        let end = start + min(length, nsText.length - start)
         guard allowZeroLength || end > start else { return nil }
         guard end > start else { return NSRange(location: start, length: 0) }
         // サロゲートペアや結合文字の途中で切れないよう、文字の境界まで広げる

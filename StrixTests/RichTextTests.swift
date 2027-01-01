@@ -158,6 +158,23 @@ struct RichTextContentTests {
         #expect(content?.attachments.isEmpty == true)
     }
 
+    /// length が Int.max でも溢れず、本文の末尾で抑えられる
+    @Test func hugeLengthDoesNotOverflow() {
+        let content = RichTextContent(attributed: [
+            "content": "短い本文",
+            "commandRuns": [
+                commandRun(start: 2, length: Int.max, command: [
+                    "urlEndpoint": ["url": "https://example.com/huge"]
+                ])
+            ],
+            "attachmentRuns": [
+                attachmentRun(start: 0, length: Int.max, label: "huge")
+            ]
+        ])
+        #expect(content?.links.first?.range == NSRange(location: 2, length: 2))
+        #expect(content?.attachments.first?.range == NSRange(location: 0, length: 4))
+    }
+
     @Test func noRunsAndUnsafeSchemes() {
         let plain = RichTextContent(attributed: ["content": "ただの本文"])
         #expect(plain?.links.isEmpty == true)
@@ -345,6 +362,20 @@ struct RichTextContentTests {
         // 収まる場合はそのまま
         let short = text("短い本文")
         #expect(RichTextView.truncated(short, width: 300, limit: 2) == short)
+    }
+
+    /// 家族の絵文字（結合文字）ばかりでも、入る行を落とさない
+    @Test func truncatedKeepsComposedCharacterLines() {
+        let font = UIFont.preferredFont(forTextStyle: .subheadline)
+        let family = "👨‍👩‍👧‍👦"
+        let full = NSAttributedString(
+            string: Array(repeating: family, count: 10).joined(separator: "\n"),
+            attributes: [.font: font])
+        let result = RichTextView.truncated(full, width: 300, limit: 2)
+        #expect(result.string.components(separatedBy: family).count - 1 == 2)
+        #expect(result.string.contains("\n"))
+        #expect(result.string.hasSuffix("…"))
+        #expect(!RichTextView.exceedsLineLimit(result, width: 300, limit: 2))
     }
 
     /// リンク判定は右から左へ読む行でも、行末の先の空白でも間違わない

@@ -212,31 +212,28 @@ struct RichTextView: View {
             !exceedsLineLimit(candidate(prefixLength: prefixLength), width: width, limit: limit)
         }
 
-        // 「…」まで含めて制限行に収まる最長の接頭辞を二分探索する
-        var low = 0
-        var high = upperBound
-        while low < high {
-            let mid = (low + high + 1) / 2
-            // 結合文字やサロゲートペアの途中で切らない
-            var snapped = mid
-            if mid > 0, mid < nsText.length {
-                let composed = nsText.rangeOfComposedCharacterSequence(at: mid - 1)
-                if composed.location + composed.length > mid {
-                    snapped = composed.location
-                }
-            }
-            if snapped > low, fits(snapped) {
-                low = snapped
-            } else if snapped == low {
-                break
+        // 「…」まで含めて制限行に収まる最長の接頭辞を、文字の境界の上で二分探索する
+        var boundaries = [0]
+        while boundaries.last! < upperBound {
+            let composed = nsText.rangeOfComposedCharacterSequence(at: boundaries.last!)
+            let next = composed.location + composed.length
+            guard next > boundaries.last!, next <= upperBound else { break }
+            boundaries.append(next)
+        }
+        var lowIndex = 0
+        var highIndex = boundaries.count - 1
+        while lowIndex < highIndex {
+            let midIndex = (lowIndex + highIndex + 1) / 2
+            if fits(boundaries[midIndex]) {
+                lowIndex = midIndex
             } else {
-                high = snapped - 1
+                highIndex = midIndex - 1
             }
         }
-        var result = candidate(prefixLength: low)
-        while low > 0, exceedsLineLimit(result, width: width, limit: limit) {
-            low -= 1
-            result = candidate(prefixLength: low)
+        var result = candidate(prefixLength: boundaries[lowIndex])
+        while lowIndex > 0, exceedsLineLimit(result, width: width, limit: limit) {
+            lowIndex -= 1
+            result = candidate(prefixLength: boundaries[lowIndex])
         }
         return result
     }
