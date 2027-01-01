@@ -1704,7 +1704,7 @@ struct VideoDescriptionParsingTests {
             ]
         ]
         let (desc, views, date) = ContentClient.extractVideoDescription(from: json)
-        #expect(desc == "テスト説明文です")
+        #expect(desc?.text == "テスト説明文です")
         #expect(views == "1,234回視聴")
         #expect(date == "2025/01/15")
     }

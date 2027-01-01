@@ -4,7 +4,7 @@ import Foundation
 struct WatchNextInfo {
     var videos: [VideoItem] = []
     var ownerAvatarURL: URL?
-    var description: String?
+    var description: RichTextContent?
     var viewCount: String?
     var publishDate: String?
     var chapters: [VideoChapter] = []

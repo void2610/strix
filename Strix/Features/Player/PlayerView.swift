@@ -24,6 +24,7 @@ struct PlayerView: View {
     @State private var panel: PlayerPanel?
     @State private var showQueue = false
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.openURL) private var openURL
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
 
@@ -246,12 +247,8 @@ struct PlayerView: View {
 
     private func videoMeta(info: VideoInfo) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // タイトル・視聴回数・説明文（タップで展開/折りたたみ）
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showFullDescription.toggle()
-                }
-            } label: {
+            // タイトル・視聴回数・説明文（リンク以外をタップで展開/折りたたみ）
+            VStack(alignment: .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 4) {
                     // タイトル
                     Text(info.title)
@@ -273,14 +270,23 @@ struct PlayerView: View {
                             }
                         }
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { toggleDescription() }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint(showFullDescription ? "説明文を閉じる" : "説明文を開く")
 
-                    // 説明文（展開時のみ）
-                    if showFullDescription, let desc = vm.videoDescription, !desc.isEmpty {
-                        Text(desc)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 4)
+                // 説明文（展開時のみ）
+                if showFullDescription, let desc = vm.videoDescription, !desc.isEmpty {
+                    RichTextView(content: desc, textStyle: .callout, textColor: .secondaryLabel,
+                                 onOpen: openRichDestination, onTap: toggleDescription)
+                        .padding(.top, 4)
 
+                    Button {
+                        toggleDescription()
+                    } label: {
                         HStack {
                             Spacer()
                             Image(systemName: "chevron.up")
@@ -288,16 +294,17 @@ struct PlayerView: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                         }
-                        .padding(.top, 4)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(showFullDescription ? Color(.secondarySystemBackground).opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 12))
-                .padding(.horizontal, showFullDescription ? 8 : 0)
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(showFullDescription ? Color(.secondarySystemBackground).opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, showFullDescription ? 8 : 0)
 
             // 公式クライアントと同じく、チャプター一覧は説明欄を開いたときだけ出す
             if showFullDescription, !vm.chapters.isEmpty {
@@ -310,6 +317,31 @@ struct PlayerView: View {
             }
 
             actionRow
+        }
+    }
+
+    private func toggleDescription() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showFullDescription.toggle()
+        }
+    }
+
+    /// コメント・説明文のリンクを開く。動画とチャンネルはアプリ内で、それ以外は標準の方法で開く。
+    private func openRichDestination(_ destination: RichTextContent.Destination) {
+        switch destination {
+        case .video(let id, let startSeconds):
+            if id == videoID {
+                vm.seek(to: startSeconds ?? 0)
+            } else {
+                // 別の動画の開始時刻は今の再生の入口では渡せないため、先頭から再生する
+                closePanel()
+                coordinator.play(videoID: id)
+            }
+        case .channel(let id):
+            closePanel()
+            coordinator.navigateToChannel(ChannelDestination(channelId: id))
+        case .url(let url):
+            openURL(url)
         }
     }
 
@@ -528,8 +560,8 @@ struct PlayerView: View {
     // MARK: - コメント
 
     /// コメント展開バー（公式クライアント風）。タップでシートを開く。
+    @ViewBuilder
     private var commentsSection: some View {
-        Group {
             if vm.isLoadingComments {
                 // ローディング中は薄いプレースホルダー
                 HStack {
@@ -543,9 +575,9 @@ struct PlayerView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             } else if !vm.comments.isEmpty {
-                Button { openPanel(.comments) } label: {
-                    VStack(spacing: 0) {
-                        // ヘッダー行
+                VStack(spacing: 0) {
+                    // ヘッダー行
+                    Button { openPanel(.comments) } label: {
                         HStack {
                             Text("コメント")
                                 .font(.subheadline)
@@ -564,45 +596,45 @@ struct PlayerView: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
                         .padding(.bottom, 8)
-
-                        // 先頭コメントのプレビュー
-                        if let first = vm.comments.first {
-                            HStack(alignment: .top, spacing: 8) {
-                                // アバター
-                                Group {
-                                    if let url = first.authorAvatarURL {
-                                        LazyImage(url: url) { state in
-                                            if let image = state.image {
-                                                image.resizable().scaledToFill()
-                                            } else {
-                                                commentAvatarPlaceholder
-                                            }
-                                        }
-                                    } else {
-                                        commentAvatarPlaceholder
-                                    }
-                                }
-                                .frame(width: 24, height: 24)
-                                .clipShape(Circle())
-
-                                Text(first.contentText)
-                                    .font(.caption)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 12)
-                        }
+                        .contentShape(Rectangle())
                     }
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
+                    .buttonStyle(.plain)
+
+                    // 先頭コメントのプレビュー（リンク以外をタップで一覧を開く）
+                    if let first = vm.comments.first {
+                        HStack(alignment: .top, spacing: 8) {
+                            // アバター
+                            Group {
+                                if let url = first.authorAvatarURL {
+                                    LazyImage(url: url) { state in
+                                        if let image = state.image {
+                                            image.resizable().scaledToFill()
+                                        } else {
+                                            commentAvatarPlaceholder
+                                        }
+                                    }
+                                } else {
+                                    commentAvatarPlaceholder
+                                }
+                            }
+                            .frame(width: 24, height: 24)
+                            .clipShape(Circle())
+                            .onTapGesture { openPanel(.comments) }
+
+                            RichTextView(content: first.content, textStyle: .caption1,
+                                         lineLimit: 2, onOpen: openRichDestination,
+                                         onTap: { openPanel(.comments) })
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                    }
                 }
-                .buttonStyle(.plain)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
-        }
     }
 
     /// コメント全件表示シート
@@ -766,8 +798,9 @@ struct PlayerView: View {
                 }
 
                 // コメント本文（タップで全文展開）
-                ExpandableCommentText(text: comment.contentText,
-                                      font: isReply ? .caption : .subheadline)
+                ExpandableCommentText(content: comment.content,
+                                      textStyle: isReply ? .caption1 : .subheadline,
+                                      onOpen: openRichDestination)
 
                 // 高評価数
                 if let likes = comment.likeCountText, !likes.isEmpty {
@@ -837,8 +870,9 @@ struct PlayerView: View {
 
 /// コメント本文。既定は4行で折りたたみ、切り詰めが起きる場合のみタップで全文展開できる。
 private struct ExpandableCommentText: View {
-    let text: String
-    let font: Font
+    let content: RichTextContent
+    let textStyle: UIFont.TextStyle
+    let onOpen: (RichTextContent.Destination) -> Void
     private let collapsedLimit = 4
 
     @State private var expanded = false
@@ -846,10 +880,10 @@ private struct ExpandableCommentText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(text)
-                .font(font)
-                .lineLimit(expanded ? nil : collapsedLimit)
-                .fixedSize(horizontal: false, vertical: true)
+            RichTextView(content: content, textStyle: textStyle,
+                         lineLimit: expanded ? nil : collapsedLimit,
+                         onOpen: onOpen, onTap: toggleExpanded)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
                     ZStack {
                         heightProbe(lineLimit: collapsedLimit, isFull: false)
@@ -866,21 +900,22 @@ private struct ExpandableCommentText: View {
                     .font(.caption2)
                     .fontWeight(.semibold)
                     .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleExpanded() }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard truncated else { return }
-            withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-        }
+    }
+
+    private func toggleExpanded() {
+        guard truncated else { return }
+        withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
     }
 
     private func heightProbe(lineLimit: Int?, isFull: Bool) -> some View {
-        Text(text)
-            .font(font)
-            .lineLimit(lineLimit)
+        RichTextView(content: content, textStyle: textStyle, lineLimit: lineLimit)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(GeometryReader { geo in
                 Color.clear.preference(key: CommentHeightKey.self, value: [isFull: geo.size.height])
             })

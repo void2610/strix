@@ -1,0 +1,248 @@
+//
+//  RichTextContent.swift
+//  Strix
+//
+
+import Foundation
+
+/// コメント本文・動画説明文のように、リンクと画像（カスタム絵文字など）を含むテキスト。
+/// 範囲はすべて UTF-16 単位（Innertube の startIndex / length と同じ）。
+struct RichTextContent: Equatable, Hashable {
+    enum Destination: Equatable, Hashable {
+        case video(id: String, startSeconds: Double?)
+        case channel(id: String)
+        case url(URL)
+    }
+
+    struct Link: Equatable, Hashable {
+        let range: NSRange
+        let destination: Destination
+    }
+
+    struct Attachment: Equatable, Hashable {
+        let range: NSRange
+        let imageURL: URL
+        /// VoiceOver で読む名前（例: thinkKansya）
+        let label: String?
+        /// Innertube の layoutProperties の大きさ（pt）。無い場合は nil
+        let layoutWidth: Double?
+        let layoutHeight: Double?
+    }
+
+    let text: String
+    let links: [Link]
+    let attachments: [Attachment]
+
+    var isEmpty: Bool { text.isEmpty }
+
+    init(text: String, links: [Link] = [], attachments: [Attachment] = []) {
+        self.text = text
+        self.links = links
+        self.attachments = attachments
+    }
+
+    /// Innertube の attributed text（content + commandRuns + attachmentRuns）から作る。
+    /// 範囲が壊れている run は捨て、本文は必ず残す。
+    init?(attributed dict: [String: Any]) {
+        guard let text = dict["content"] as? String else { return nil }
+        self.text = text
+        let nsText = text as NSString
+
+        var links: [Link] = []
+        for run in dict["commandRuns"] as? [[String: Any]] ?? [] {
+            guard let range = Self.validRange(run, in: nsText, allowZeroLength: false),
+                  let destination = Self.destination(fromCommandRun: run),
+                  !links.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) else { continue }
+            links.append(Link(range: range, destination: destination))
+        }
+        self.links = links.sorted { $0.range.location < $1.range.location }
+
+        var attachments: [Attachment] = []
+        for run in dict["attachmentRuns"] as? [[String: Any]] ?? [] {
+            guard let range = Self.validRange(run, in: nsText, allowZeroLength: true),
+                  let attachment = Self.attachment(fromRun: run, range: range),
+                  !attachments.contains(where: {
+                      $0.range.length > 0 && range.length > 0
+                          && NSIntersectionRange($0.range, range).length > 0
+                  }) else { continue }
+            attachments.append(attachment)
+        }
+        self.attachments = attachments.sorted { $0.range.location < $1.range.location }
+    }
+
+    /// 絵文字の代わりの文字を名前へ置き換えた、読み上げ用の本文
+    var accessibilityText: String {
+        var result = ""
+        var cursor = 0
+        let nsText = text as NSString
+        for attachment in attachments where attachment.range.length > 0 {
+            guard attachment.range.location >= cursor else { continue }
+            result += nsText.substring(with: NSRange(location: cursor,
+                                                     length: attachment.range.location - cursor))
+            result += attachment.label ?? nsText.substring(with: attachment.range)
+            cursor = attachment.range.location + attachment.range.length
+        }
+        result += nsText.substring(from: cursor)
+        return result
+    }
+
+    // MARK: - 範囲
+
+    private static func validRange(_ run: [String: Any], in nsText: NSString,
+                                   allowZeroLength: Bool) -> NSRange? {
+        guard let start = (run["startIndex"] as? NSNumber)?.intValue,
+              let length = (run["length"] as? NSNumber)?.intValue,
+              start >= 0, length >= 0, start <= nsText.length else { return nil }
+        let end = min(start + length, nsText.length)
+        guard allowZeroLength || end > start else { return nil }
+        guard end > start else { return NSRange(location: start, length: 0) }
+        // サロゲートペアや結合文字の途中で切れないよう、文字の境界まで広げる
+        return nsText.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
+    }
+
+    // MARK: - リンク先
+
+    private static func destination(fromCommandRun run: [String: Any]) -> Destination? {
+        let onTap = run["onTap"] as? [String: Any] ?? run
+        guard let command = onTap["innertubeCommand"] as? [String: Any] else { return nil }
+
+        if let watch = command["watchEndpoint"] as? [String: Any],
+           let videoId = watch["videoId"] as? String, !videoId.isEmpty {
+            let start = (watch["startTimeSeconds"] as? NSNumber)?.doubleValue
+            return .video(id: videoId, startSeconds: start)
+        }
+        if let reel = command["reelWatchEndpoint"] as? [String: Any],
+           let videoId = reel["videoId"] as? String, !videoId.isEmpty {
+            return .video(id: videoId, startSeconds: nil)
+        }
+        if let browse = command["browseEndpoint"] as? [String: Any] {
+            if let browseId = browse["browseId"] as? String, browseId.hasPrefix("UC"), browseId.count > 2 {
+                return .channel(id: browseId)
+            }
+            // プレイリスト・ハッシュタグ・@ハンドルなど、アプリ内に画面が無いものは標準の方法で開く
+            if let base = browse["canonicalBaseUrl"] as? String,
+               let url = youtubeURL(path: base) {
+                return destination(fromYouTubeURL: url) ?? .url(url)
+            }
+            return nil
+        }
+        if let urlEndpoint = command["urlEndpoint"] as? [String: Any],
+           let urlString = urlEndpoint["url"] as? String {
+            return destination(fromURLString: urlString)
+        }
+        if let search = command["searchEndpoint"] as? [String: Any],
+           let query = search["query"] as? String, !query.isEmpty,
+           var components = URLComponents(string: "https://www.youtube.com/results") {
+            components.queryItems = [URLQueryItem(name: "search_query", value: query)]
+            if let url = components.url { return .url(url) }
+        }
+        return nil
+    }
+
+    /// redirect の包みを外し、http/https 以外は開かない
+    static func destination(fromURLString urlString: String) -> Destination? {
+        guard let url = URL(string: urlString) else { return nil }
+        var resolved = url
+        if isYouTubeHost(url.host), url.path == "/redirect",
+           let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+               .queryItems?.first(where: { $0.name == "q" })?.value,
+           let target = URL(string: query) {
+            resolved = target
+        }
+        guard let scheme = resolved.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = resolved.host, !host.isEmpty else { return nil }
+        return destination(fromYouTubeURL: resolved) ?? .url(resolved)
+    }
+
+    /// YouTube の動画・チャンネル URL はアプリ内で開く。それ以外は nil（標準の方法で開く）
+    private static func destination(fromYouTubeURL url: URL) -> Destination? {
+        guard isYouTubeHost(url.host) || url.host == "youtu.be" else { return nil }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let start = components?.queryItems?.first(where: { $0.name == "t" })?.value
+            .flatMap(parseTimeParameter)
+        if url.host == "youtu.be" {
+            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return id.isEmpty ? nil : .video(id: id, startSeconds: start)
+        }
+        switch url.path {
+        case "/watch":
+            guard let id = components?.queryItems?.first(where: { $0.name == "v" })?.value,
+                  !id.isEmpty else { return nil }
+            return .video(id: id, startSeconds: start)
+        default:
+            let parts = url.path.split(separator: "/").map(String.init)
+            if parts.count == 2, parts[0] == "shorts" || parts[0] == "live" {
+                return .video(id: parts[1], startSeconds: start)
+            }
+            if parts.count == 2, parts[0] == "channel", parts[1].hasPrefix("UC") {
+                return .channel(id: parts[1])
+            }
+            return nil
+        }
+    }
+
+    private static func isYouTubeHost(_ host: String?) -> Bool {
+        guard let host else { return false }
+        return host == "youtube.com" || host.hasSuffix(".youtube.com")
+    }
+
+    private static func youtubeURL(path: String) -> URL? {
+        guard path.hasPrefix("/"), !path.contains(" "),
+              let url = URL(string: "https://www.youtube.com" + path) else { return nil }
+        return url
+    }
+
+    /// "90" / "90s" / "1m30s" / "1h2m3s" を秒へ
+    private static func parseTimeParameter(_ value: String) -> Double? {
+        if let seconds = Double(value) { return seconds }
+        var total: Double = 0
+        var number = ""
+        var matched = false
+        for character in value {
+            if character.isNumber {
+                number.append(character)
+            } else if let amount = Double(number) {
+                switch character {
+                case "h": total += amount * 3600
+                case "m": total += amount * 60
+                case "s": total += amount
+                default: return nil
+                }
+                matched = true
+                number = ""
+            } else {
+                return nil
+            }
+        }
+        return matched && number.isEmpty ? total : nil
+    }
+
+    // MARK: - 画像（カスタム絵文字など）
+
+    private static func attachment(fromRun run: [String: Any], range: NSRange) -> Attachment? {
+        guard let element = run["element"] as? [String: Any],
+              let type = element["type"] as? [String: Any],
+              let imageType = type["imageType"] as? [String: Any],
+              let image = imageType["image"] as? [String: Any],
+              let sources = image["sources"] as? [[String: Any]] else { return nil }
+        let candidates = sources.compactMap { source -> (url: URL, width: Double)? in
+            guard let urlString = source["url"] as? String,
+                  let url = URL(string: urlString),
+                  url.scheme == "https" || url.scheme == "http" else { return nil }
+            return (url, (source["width"] as? NSNumber)?.doubleValue ?? 0)
+        }
+        guard let best = candidates.max(by: { $0.width < $1.width }) else { return nil }
+
+        let properties = element["properties"] as? [String: Any]
+        let layout = properties?["layoutProperties"] as? [String: Any]
+        let label = (properties?["accessibilityProperties"] as? [String: Any])?["label"] as? String
+        return Attachment(
+            range: range,
+            imageURL: best.url,
+            label: label,
+            layoutWidth: ((layout?["width"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue,
+            layoutHeight: ((layout?["height"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue
+        )
+    }
+}
