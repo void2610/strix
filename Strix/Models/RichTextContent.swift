@@ -19,7 +19,7 @@ struct RichTextContent: Equatable, Hashable {
             case .video(let id, let startSeconds):
                 var components = URLComponents(string: "https://www.youtube.com/watch")!
                 components.queryItems = [URLQueryItem(name: "v", value: id)]
-                if let startSeconds {
+                if let startSeconds = RichTextContent.validatedStartSeconds(startSeconds) {
                     let seconds = startSeconds.truncatingRemainder(dividingBy: 1) == 0
                         ? String(Int(startSeconds)) : String(startSeconds)
                     components.queryItems?.append(URLQueryItem(name: "t", value: seconds))
@@ -131,7 +131,8 @@ struct RichTextContent: Equatable, Hashable {
 
         if let watch = command["watchEndpoint"] as? [String: Any],
            let videoId = watch["videoId"] as? String, !videoId.isEmpty {
-            let start = (watch["startTimeSeconds"] as? NSNumber)?.doubleValue
+            let start = Self.validatedStartSeconds(
+                (watch["startTimeSeconds"] as? NSNumber)?.doubleValue)
             return .video(id: videoId, startSeconds: start)
         }
         if let reel = command["reelWatchEndpoint"] as? [String: Any],
@@ -216,29 +217,47 @@ struct RichTextContent: Equatable, Hashable {
         return url
     }
 
-    /// "90" / "90s" / "1m30s" / "1h2m3s" を秒へ
+    /// 開始時刻として受け付ける上限（秒）
+    static let maximumStartSeconds: Double = 1_000_000
+
+    /// 有限で 0 以上・上限以内の開始時刻だけを通す
+    static func validatedStartSeconds(_ seconds: Double?) -> Double? {
+        guard let seconds, seconds.isFinite,
+              seconds >= 0, seconds <= maximumStartSeconds else { return nil }
+        return seconds
+    }
+
+    /// "90" / "90s" / "1m30s" / "1h2m3s" を秒へ。ASCII の数字と h/m/s だけを受け付ける
     private static func parseTimeParameter(_ value: String) -> Double? {
-        if let seconds = Double(value) { return seconds }
-        var total: Double = 0
-        var number = ""
+        guard !value.isEmpty else { return nil }
+        var total = 0
+        var amount: Int?
         var matched = false
         for character in value {
-            if character.isNumber {
-                number.append(character)
-            } else if let amount = Double(number) {
-                switch character {
-                case "h": total += amount * 3600
-                case "m": total += amount * 60
-                case "s": total += amount
-                default: return nil
-                }
+            if let digit = character.asciiValue, (48...57).contains(digit) {
+                let next = (amount ?? 0) * 10 + Int(digit - 48)
+                // 上限を超えた時点で無効（長い数字でも溢れない）
+                guard next <= Int(maximumStartSeconds) else { return nil }
+                amount = next
+            } else if character == "h" || character == "m" || character == "s" {
+                guard let value = amount else { return nil }
+                let multiplier = character == "h" ? 3600 : character == "m" ? 60 : 1
+                guard value <= Int(maximumStartSeconds) / multiplier else { return nil }
+                total += value * multiplier
+                guard total <= Int(maximumStartSeconds) else { return nil }
                 matched = true
-                number = ""
+                amount = nil
+                // 単位の後に数字が続く形（"1m30s"）だけを許し、単位の連続は弾く
             } else {
                 return nil
             }
         }
-        return matched && number.isEmpty ? total : nil
+        if let amount {
+            // 単位なしは全体が数字だけのとき（"90"）だけ有効
+            guard !matched else { return nil }
+            total = amount
+        }
+        return validatedStartSeconds(Double(total))
     }
 
     // MARK: - 画像（カスタム絵文字など）

@@ -153,6 +153,116 @@ struct RichTextView: View {
         }
         return lines > limit
     }
+
+    /// 行数制限に収まるよう末尾を切り、「…」を付けた文字列を返す。
+    /// UITextView の truncatingTail は、切り捨て位置の直前が添付画像だと
+    /// その画像をもう1つ描いてしまうため、切り捨てはここで行う。
+    static func truncated(_ attributedText: NSAttributedString,
+                          width: CGFloat, limit: Int) -> NSAttributedString {
+        guard width > 0, limit > 0,
+              exceedsLineLimit(attributedText, width: width, limit: limit) else {
+            return attributedText
+        }
+        let nsText = attributedText.string as NSString
+        // 制限行目の次の行が始まる位置より先は、どう切っても入らない
+        var upperBound = attributedText.length
+        let storage = NSTextContentStorage()
+        storage.attributedString = attributedText
+        let layoutManager = NSTextLayoutManager()
+        storage.addTextLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: width,
+                                                     height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layoutManager.textContainer = container
+        var lines = 0
+        layoutManager.enumerateTextLayoutFragments(from: layoutManager.documentRange.location,
+                                                   options: [.ensuresLayout]) { fragment in
+            let elementStart = storage.offset(from: layoutManager.documentRange.location,
+                                              to: fragment.rangeInElement.location)
+            for line in fragment.textLineFragments {
+                lines += 1
+                if lines == limit + 1 {
+                    upperBound = elementStart + line.characterRange.location
+                    return false
+                }
+            }
+            return true
+        }
+
+        var ellipsisAttributes = attributedText.attributes(at: 0, effectiveRange: nil)
+        ellipsisAttributes[.link] = nil
+        ellipsisAttributes[.attachment] = nil
+        ellipsisAttributes[RichTextTextView.destinationKey] = nil
+
+        func candidate(prefixLength: Int) -> NSAttributedString {
+            var end = min(prefixLength, attributedText.length)
+            while end > 0 {
+                let character = nsText.substring(with: NSRange(location: end - 1, length: 1))
+                guard character == " " || character == "\n" || character == "\t" else { break }
+                end -= 1
+            }
+            let result = NSMutableAttributedString(
+                attributedString: attributedText.attributedSubstring(
+                    from: NSRange(location: 0, length: end)))
+            result.append(NSAttributedString(string: "…", attributes: ellipsisAttributes))
+            return result
+        }
+        func fits(_ prefixLength: Int) -> Bool {
+            !exceedsLineLimit(candidate(prefixLength: prefixLength), width: width, limit: limit)
+        }
+
+        // 「…」まで含めて制限行に収まる最長の接頭辞を二分探索する
+        var low = 0
+        var high = upperBound
+        while low < high {
+            let mid = (low + high + 1) / 2
+            // 結合文字やサロゲートペアの途中で切らない
+            var snapped = mid
+            if mid > 0, mid < nsText.length {
+                let composed = nsText.rangeOfComposedCharacterSequence(at: mid - 1)
+                if composed.location + composed.length > mid {
+                    snapped = composed.location
+                }
+            }
+            if snapped > low, fits(snapped) {
+                low = snapped
+            } else if snapped == low {
+                break
+            } else {
+                high = snapped - 1
+            }
+        }
+        var result = candidate(prefixLength: low)
+        while low > 0, exceedsLineLimit(result, width: width, limit: limit) {
+            low -= 1
+            result = candidate(prefixLength: low)
+        }
+        return result
+    }
+
+    /// 押した場所がリンクかどうかを返す。
+    /// 右から左へ読む行でも間違わないよう、文字位置は UITextView の標準の取得に任せ、
+    /// その文字の矩形に点が入っていることまで確かめる（行末の先の空白をリンクとしない）。
+    static func isLink(at point: CGPoint, in textView: UITextView) -> Bool {
+        guard textView.attributedText.length > 0,
+              let range = textView.characterRange(at: point) else { return false }
+        let index = textView.offset(from: textView.beginningOfDocument, to: range.start)
+        guard index >= 0, index < textView.attributedText.length else { return false }
+        var effectiveRange = NSRange(location: 0, length: 0)
+        let attributes = textView.attributedText.attributes(
+            at: index, effectiveRange: &effectiveRange)
+        guard attributes[RichTextTextView.destinationKey] != nil
+            || attributes[.link] != nil else { return false }
+        // 文字単位の矩形は結合文字などでずれるため、リンク範囲全体の矩形で確かめる
+        guard let start = textView.position(from: textView.beginningOfDocument,
+                                            offset: effectiveRange.location),
+            let end = textView.position(from: start, offset: effectiveRange.length),
+            let linkRange = textView.textRange(from: start, to: end) else { return false }
+        let rects = textView.selectionRects(for: linkRange).map(\.rect)
+            .filter { !$0.isEmpty && $0.width.isFinite && $0.height.isFinite }
+        return rects.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
+    }
 }
 
 private struct RichTextTextView: UIViewRepresentable {
@@ -174,7 +284,8 @@ private struct RichTextTextView: UIViewRepresentable {
         storage.addTextLayoutManager(layoutManager)
         let container = NSTextContainer(size: .zero)
         container.lineFragmentPadding = 0
-        container.lineBreakMode = .byTruncatingTail
+        // 行数制限の切り捨ては RichTextView.truncated で行う
+        container.lineBreakMode = .byWordWrapping
         layoutManager.textContainer = container
 
         let textView = UITextView(frame: .zero, textContainer: container)
@@ -200,11 +311,6 @@ private struct RichTextTextView: UIViewRepresentable {
         coordinator.onTruncatedChange = onTruncatedChange
         coordinator.links = content.links
 
-        let maximumLines = lineLimit ?? 0
-        if textView.textContainer.maximumNumberOfLines != maximumLines {
-            textView.textContainer.maximumNumberOfLines = maximumLines
-            coordinator.cachedSize = nil
-        }
         let accessibilityText = content.accessibilityText
         if textView.accessibilityValue != accessibilityText {
             textView.accessibilityValue = accessibilityText
@@ -217,6 +323,8 @@ private struct RichTextTextView: UIViewRepresentable {
                                         colorScheme: colorScheme,
                                         imageSignature: imageSignature)
         guard coordinator.renderKey != key else {
+            coordinator.applyDisplay(to: textView, width: coordinator.lastWidth,
+                                     lineLimit: lineLimit)
             coordinator.reportTruncationIfNeeded(width: coordinator.lastWidth,
                                                  limit: truncationLimit)
             return
@@ -230,6 +338,8 @@ private struct RichTextTextView: UIViewRepresentable {
         coordinator.invalidateCachedLayout()
         textView.linkTextAttributes = [.foregroundColor: textView.tintColor as Any]
         textView.attributedText = attributedText
+        coordinator.applyDisplay(to: textView, width: coordinator.lastWidth,
+                                 lineLimit: lineLimit)
         coordinator.reportTruncationIfNeeded(width: coordinator.lastWidth,
                                              limit: truncationLimit)
     }
@@ -253,6 +363,7 @@ private struct RichTextTextView: UIViewRepresentable {
         let width = proposal.width ?? textView.bounds.width
         guard width > 0 else { return nil }
         coordinator.lastWidth = width
+        coordinator.applyDisplay(to: textView, width: width, lineLimit: lineLimit)
         coordinator.reportTruncationIfNeeded(width: width, limit: truncationLimit)
 
         let sizeKey = Coordinator.SizeKey(renderKey: coordinator.renderKey,
@@ -310,11 +421,29 @@ private struct RichTextTextView: UIViewRepresentable {
         var cachedSize: CGSize?
         private var truncationKey: TruncationKey?
         private var reportedTruncated: Bool?
+        private var displayedKey: SizeKey?
 
         func invalidateCachedLayout() {
             cachedSize = nil
             cachedSizeKey = nil
             truncationKey = nil
+            displayedKey = nil
+        }
+
+        /// 行数制限に合わせて切り捨てた文字列を表示する（幅が決まってから）
+        func applyDisplay(to textView: UITextView, width: CGFloat, lineLimit: Int?) {
+            guard width > 0, let attributedText else { return }
+            let key = SizeKey(renderKey: renderKey, width: width, lineLimit: lineLimit)
+            guard displayedKey != key else { return }
+            displayedKey = key
+            cachedSize = nil
+            cachedSizeKey = nil
+            let displayed = lineLimit.map {
+                RichTextView.truncated(attributedText, width: width, limit: $0)
+            } ?? attributedText
+            if textView.attributedText != displayed {
+                textView.attributedText = displayed
+            }
         }
 
         func reportTruncationIfNeeded(width: CGFloat, limit: Int?) {
@@ -357,34 +486,8 @@ private struct RichTextTextView: UIViewRepresentable {
             true
         }
 
-        /// 描画と同じ NSTextLayoutManager で、押した場所がリンクかどうかを返す
         private static func isLink(at point: CGPoint, in textView: UITextView) -> Bool {
-            guard let layoutManager = textView.textLayoutManager,
-                  let storage = layoutManager.textContentManager as? NSTextContentStorage,
-                  textView.attributedText.length > 0 else { return false }
-            let location = CGPoint(x: point.x - textView.textContainerInset.left,
-                                   y: point.y - textView.textContainerInset.top)
-            layoutManager.ensureLayout(for: layoutManager.documentRange)
-            guard let fragment = layoutManager.textLayoutFragment(for: location) else { return false }
-            for line in fragment.textLineFragments {
-                let lineRect = line.typographicBounds.offsetBy(dx: fragment.layoutFragmentFrame.origin.x,
-                                                               dy: fragment.layoutFragmentFrame.origin.y)
-                guard lineRect.insetBy(dx: -2, dy: -2).contains(location) else { continue }
-                let elementStart = storage.offset(from: layoutManager.documentRange.location,
-                                                  to: fragment.rangeInElement.location)
-                let start = elementStart + line.characterRange.location
-                let end = start + line.characterRange.length
-                guard start < end else { return false }
-                var index = start
-                for candidate in start..<end {
-                    let x = line.locationForCharacter(at: candidate - start).x
-                        + fragment.layoutFragmentFrame.origin.x
-                    if x <= location.x { index = candidate }
-                }
-                return textView.attributedText.attribute(RichTextTextView.destinationKey,
-                                                         at: index, effectiveRange: nil) != nil
-            }
-            return false
+            RichTextView.isLink(at: point, in: textView)
         }
     }
 

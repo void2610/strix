@@ -226,6 +226,40 @@ struct RichTextContentTests {
             == URL(string: "https://note.com/think_mp4")!)
     }
 
+    /// 壊れた開始時刻で落ちず、開始時刻なしの動画リンクになる
+    @Test func invalidStartSeconds() {
+        for value in ["1e20", "inf", "nan", "-5", "99999999999999999999h",
+                      "１２３", "99999999999999999999", "1000001", "1.5", ""] {
+            let destination = RichTextContent.destination(
+                fromURLString: "https://youtu.be/abc123?t=\(value)")
+            #expect(destination == .video(id: "abc123", startSeconds: nil),
+                    "t=\(value)")
+        }
+        // 正しい形は今までどおり
+        #expect(RichTextContent.destination(fromURLString: "https://youtu.be/abc123?t=90")
+            == .video(id: "abc123", startSeconds: 90))
+        #expect(RichTextContent.destination(fromURLString: "https://youtu.be/abc123?t=1h2m3s")
+            == .video(id: "abc123", startSeconds: 3723))
+        #expect(RichTextContent.destination(fromURLString: "https://youtu.be/abc123?t=0")
+            == .video(id: "abc123", startSeconds: 0))
+        // watchEndpoint の startTimeSeconds も同じ確かめをする
+        for start in [1e20, Double.infinity, Double.nan, -5.0, 1_000_001.0] {
+            let content = RichTextContent(attributed: [
+                "content": "動画",
+                "commandRuns": [commandRun(start: 0, length: 2, command: [
+                    "watchEndpoint": ["videoId": "abc123", "startTimeSeconds": start]
+                ])]
+            ])
+            #expect(content?.links.first?.destination
+                == .video(id: "abc123", startSeconds: nil), "start=\(start)")
+        }
+        // url 側も範囲外で落ちず、t を付けない
+        for start in [1e20, Double.infinity, Double.nan, -5.0] {
+            #expect(RichTextContent.Destination.video(id: "abc123", startSeconds: start).url
+                == URL(string: "https://www.youtube.com/watch?v=abc123")!)
+        }
+    }
+
     /// 絵文字画像の URL の大きさ指定を表示に必要な画素数以上へ替える
     @Test func upscaledEmojiImageURL() {
         let base = "https://yt3.googleusercontent.com/emoji"
@@ -262,6 +296,106 @@ struct RichTextContentTests {
         }
         #expect(!RichTextView.exceedsLineLimit(text(4), width: 200, limit: 4))
         #expect(RichTextView.exceedsLineLimit(text(5), width: 200, limit: 4))
+    }
+
+    /// 切り捨て位置の直前が添付画像でも、画像が増えず「…」で終わる
+    @Test func truncatedKeepsAttachmentCount() {
+        let font = UIFont.preferredFont(forTextStyle: .caption1)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = font.lineHeight
+        func attachment() -> NSAttributedString {
+            let textAttachment = NSTextAttachment()
+            textAttachment.image = UIImage(systemName: "star")
+            let size = RichTextView.displaySize(
+                for: RichTextContent.Attachment(
+                    range: NSRange(location: 0, length: 1),
+                    imageURL: URL(string: "https://example.com/emoji.png")!,
+                    label: "emoji", layoutWidth: 16, layoutHeight: 16),
+                font: font)
+            textAttachment.bounds = CGRect(x: 0, y: (font.capHeight - size.height) / 2,
+                                           width: size.width, height: size.height)
+            let segment = NSMutableAttributedString(attachment: textAttachment)
+            segment.addAttributes([.font: font, .paragraphStyle: paragraph],
+                                  range: NSRange(location: 0, length: segment.length))
+            return segment
+        }
+        func text(_ string: String) -> NSAttributedString {
+            NSAttributedString(string: string,
+                               attributes: [.font: font, .paragraphStyle: paragraph])
+        }
+        // 固定コメントの1行目（先頭と末尾に絵文字が1つずつ）と、その後の本文
+        let full = NSMutableAttributedString()
+        full.append(attachment())
+        full.append(text("本年最後の動画となります。今年も沢山ありがとうございました"))
+        full.append(attachment())
+        full.append(text("\nそして、この動画のために緊急で0から全て創り直しました。魂の年末。駆け抜けました。\n来年は行きたいところまで行きましょう。"))
+
+        func attachmentCount(_ string: NSAttributedString) -> Int {
+            string.string.filter { $0 == "\u{FFFC}" }.count
+        }
+        // プレビュー（2行）: 絵文字は先頭と末尾の2つのまま
+        let preview = RichTextView.truncated(full, width: 300, limit: 2)
+        #expect(attachmentCount(preview) == 2)
+        #expect(preview.string.hasSuffix("…"))
+        #expect(!RichTextView.exceedsLineLimit(preview, width: 300, limit: 2))
+        // 折りたたみ（4行）でも増えない
+        let collapsed = RichTextView.truncated(full, width: 300, limit: 4)
+        #expect(attachmentCount(collapsed) == 2)
+        #expect(!RichTextView.exceedsLineLimit(collapsed, width: 300, limit: 4))
+        // 収まる場合はそのまま
+        let short = text("短い本文")
+        #expect(RichTextView.truncated(short, width: 300, limit: 2) == short)
+    }
+
+    /// リンク判定は右から左へ読む行でも、行末の先の空白でも間違わない
+    @MainActor
+    @Test func isLinkRightToLeftAndBlank() {
+        func makeTextView(_ text: String, linkRange: NSRange) -> UITextView {
+            let font = UIFont.preferredFont(forTextStyle: .subheadline)
+            let attributed = NSMutableAttributedString(
+                string: text, attributes: [.font: font])
+            attributed.addAttribute(.link, value: URL(string: "https://example.com")!,
+                                    range: linkRange)
+            let textView = UITextView(frame: CGRect(x: 0, y: 0, width: 300, height: 100))
+            textView.isEditable = false
+            textView.isScrollEnabled = false
+            textView.textContainerInset = .zero
+            textView.textContainer.lineFragmentPadding = 0
+            textView.attributedText = attributed
+            textView.layoutIfNeeded()
+            return textView
+        }
+        func center(of range: NSRange, in textView: UITextView) -> CGPoint {
+            let start = textView.position(from: textView.beginningOfDocument,
+                                          offset: range.location)!
+            let end = textView.position(from: start, offset: range.length)!
+            let rect = textView.firstRect(for: textView.textRange(from: start, to: end)!)
+            return CGPoint(x: rect.midX, y: rect.midY)
+        }
+
+        // アラビア語の行の中のリンク（「ここを押す」の部分）
+        let rtlText = "مرحبا اضغط هنا من فضلك"
+        let rtlLink = (rtlText as NSString).range(of: "اضغط هنا")
+        let rtlView = makeTextView(rtlText, linkRange: rtlLink)
+        let rtlLinkCenter = center(of: rtlLink, in: rtlView)
+        #expect(RichTextView.isLink(at: rtlLinkCenter, in: rtlView))
+        let rtlPlain = (rtlText as NSString).range(of: "مرحبا")
+        #expect(!RichTextView.isLink(at: center(of: rtlPlain, in: rtlView), in: rtlView))
+
+        // 短い行の行末より先の空白はリンクではない（左から右・右から左の両方）
+        let ltrText = "link"
+        let ltrView = makeTextView(ltrText, linkRange: NSRange(location: 0, length: 4))
+        let ltrCenter = center(of: NSRange(location: 0, length: 4), in: ltrView)
+        #expect(RichTextView.isLink(at: ltrCenter, in: ltrView))
+        #expect(!RichTextView.isLink(at: CGPoint(x: 290, y: ltrCenter.y), in: ltrView))
+
+        let shortRTL = "رابط"
+        let rtlShortView = makeTextView(
+            shortRTL, linkRange: NSRange(location: 0, length: (shortRTL as NSString).length))
+        let rtlCenter = center(
+            of: NSRange(location: 0, length: (shortRTL as NSString).length), in: rtlShortView)
+        #expect(RichTextView.isLink(at: rtlCenter, in: rtlShortView))
+        #expect(!RichTextView.isLink(at: CGPoint(x: 10, y: rtlCenter.y), in: rtlShortView))
     }
 
     /// 長さ0の絵文字も読み上げ本文に名前が入る
