@@ -12,6 +12,25 @@ struct RichTextContent: Equatable, Hashable {
         case video(id: String, startSeconds: Double?)
         case channel(id: String)
         case url(URL)
+
+        /// 長押しメニューやコピーで使う本当の URL
+        var url: URL {
+            switch self {
+            case .video(let id, let startSeconds):
+                var components = URLComponents(string: "https://www.youtube.com/watch")!
+                components.queryItems = [URLQueryItem(name: "v", value: id)]
+                if let startSeconds {
+                    let seconds = startSeconds.truncatingRemainder(dividingBy: 1) == 0
+                        ? String(Int(startSeconds)) : String(startSeconds)
+                    components.queryItems?.append(URLQueryItem(name: "t", value: seconds))
+                }
+                return components.url!
+            case .channel(let id):
+                return URL(string: "https://www.youtube.com/channel/\(id)")!
+            case .url(let url):
+                return url
+            }
+        }
     }
 
     struct Link: Equatable, Hashable {
@@ -75,11 +94,15 @@ struct RichTextContent: Equatable, Hashable {
         var result = ""
         var cursor = 0
         let nsText = text as NSString
-        for attachment in attachments where attachment.range.length > 0 {
+        for attachment in attachments {
             guard attachment.range.location >= cursor else { continue }
             result += nsText.substring(with: NSRange(location: cursor,
                                                      length: attachment.range.location - cursor))
-            result += attachment.label ?? nsText.substring(with: attachment.range)
+            if attachment.range.length > 0 {
+                result += attachment.label ?? nsText.substring(with: attachment.range)
+            } else if let label = attachment.label, !label.isEmpty {
+                result += label
+            }
             cursor = attachment.range.location + attachment.range.length
         }
         result += nsText.substring(from: cursor)

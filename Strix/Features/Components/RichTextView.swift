@@ -15,31 +15,143 @@ struct RichTextView: View {
     var textStyle: UIFont.TextStyle = .subheadline
     var textColor: UIColor = .label
     var lineLimit: Int?
+    /// 全文がこの行数を超えるかを onTruncatedChange で知らせる（表示の行数制限とは別）
+    var truncationLimit: Int?
     var onOpen: (RichTextContent.Destination) -> Void = { _ in }
     var onTap: (() -> Void)?
+    var onTruncatedChange: ((Bool) -> Void)?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
     @State private var images: [URL: UIImage] = [:]
-    @State private var failedURLs: Set<URL> = []
+    @State private var attemptedPixelHeights: [URL: Int] = [:]
+
+    private struct LoadTaskID: Hashable {
+        let content: RichTextContent
+        let textStyle: UIFont.TextStyle
+        let dynamicTypeSize: DynamicTypeSize
+        let displayScale: CGFloat
+    }
 
     var body: some View {
         RichTextTextView(content: content, textStyle: textStyle, textColor: textColor,
-                         lineLimit: lineLimit, images: images,
-                         onOpen: onOpen, onTap: onTap)
-            .id(dynamicTypeSize)
-            .task(id: content) { await loadImages() }
+                         lineLimit: lineLimit, truncationLimit: truncationLimit,
+                         images: images, dynamicTypeSize: dynamicTypeSize,
+                         colorScheme: colorScheme,
+                         onOpen: onOpen, onTap: onTap,
+                         onTruncatedChange: onTruncatedChange)
+            .task(id: LoadTaskID(content: content, textStyle: textStyle,
+                                 dynamicTypeSize: dynamicTypeSize,
+                                 displayScale: displayScale)) {
+                await loadImages()
+            }
     }
 
     private func loadImages() async {
-        for attachment in content.attachments
-            where images[attachment.imageURL] == nil && !failedURLs.contains(attachment.imageURL) {
-            do {
-                images[attachment.imageURL] = try await ImagePipeline.shared.image(for: attachment.imageURL)
-            } catch {
-                // 失敗時は代わりの文字（例: :_thinkKansya:）を出し続ける
-                if !Task.isCancelled { failedURLs.insert(attachment.imageURL) }
+        let font = UIFont.preferredFont(forTextStyle: textStyle)
+        var targets: [URL: CGSize] = [:]
+        for attachment in content.attachments {
+            let displaySize = Self.displaySize(for: attachment, font: font)
+            let target = CGSize(width: ceil(displaySize.width * displayScale),
+                                height: ceil(displaySize.height * displayScale))
+            if let existing = targets[attachment.imageURL] {
+                targets[attachment.imageURL] = CGSize(width: max(existing.width, target.width),
+                                                      height: max(existing.height, target.height))
+            } else {
+                targets[attachment.imageURL] = target
             }
         }
+        let needed = targets.filter { url, target in
+            let loadedHeight = images[url].map { $0.size.height * $0.scale } ?? 0
+            return loadedHeight < target.height
+                && (attemptedPixelHeights[url] ?? 0) < Int(target.height)
+        }
+        guard !needed.isEmpty else { return }
+
+        // 全部そろってから一度に入れ替え、行の組み直しを繰り返さない
+        let loaded = await withTaskGroup(of: (URL, Int, UIImage?).self) { group in
+            for (url, target) in needed {
+                group.addTask {
+                    let upscaled = Self.upscaledImageURL(url, targetPixelSize: target)
+                    if upscaled != url,
+                       let image = try? await ImagePipeline.shared.image(for: upscaled) {
+                        return (url, Int(target.height), image)
+                    }
+                    let image = try? await ImagePipeline.shared.image(for: url)
+                    return (url, Int(target.height), image)
+                }
+            }
+            var results: [(URL, Int, UIImage?)] = []
+            for await result in group { results.append(result) }
+            return results
+        }
+        guard !Task.isCancelled else { return }
+        for (url, targetHeight, image) in loaded {
+            attemptedPixelHeights[url] = max(attemptedPixelHeights[url] ?? 0, targetHeight)
+            // 失敗時は代わりの文字（例: :_thinkKansya:）を出し続ける
+            if let image { images[url] = image }
+        }
+    }
+
+    /// 絵文字の表示の大きさ（pt）。行の高さが跳ねないよう文字の高さに収める
+    static func displaySize(for attachment: RichTextContent.Attachment,
+                            font: UIFont) -> CGSize {
+        let layoutHeight = attachment.layoutHeight ?? 16
+        let layoutWidth = attachment.layoutWidth ?? layoutHeight
+        let height = min(layoutHeight * font.pointSize / 14, font.lineHeight)
+        let width = layoutHeight > 0 ? height * layoutWidth / layoutHeight : height
+        return CGSize(width: width, height: height)
+    }
+
+    /// Google の画像 URL の大きさ指定（=s16-w24-h24 など）を表示に必要な画素数以上へ替える。
+    /// 形が違う URL はそのまま返す。
+    static func upscaledImageURL(_ url: URL, targetPixelSize: CGSize) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        let path = components.path
+        guard let equals = path.lastIndex(of: "="),
+              !path[path.index(after: equals)...].contains("/") else { return url }
+        let suffix = String(path[path.index(after: equals)...])
+        var changed = false
+        let tokens = suffix.split(separator: "-", omittingEmptySubsequences: false).map { token -> String in
+            guard let kind = token.first, "swh".contains(kind),
+                  let value = Int(token.dropFirst()), value > 0 else { return String(token) }
+            let target: Int
+            switch kind {
+            case "s": target = Int(max(targetPixelSize.width, targetPixelSize.height))
+            case "w": target = Int(targetPixelSize.width)
+            default: target = Int(targetPixelSize.height)
+            }
+            changed = true
+            return "\(kind)\(max(value, target))"
+        }
+        guard changed else { return url }
+        components.path = String(path[...equals]) + tokens.joined(separator: "-")
+        return components.url ?? url
+    }
+
+    /// 本体と同じ属性付き文字列を1回だけ組んで、行数制限を超えるかを返す
+    static func exceedsLineLimit(_ attributedText: NSAttributedString,
+                                 width: CGFloat, limit: Int) -> Bool {
+        guard width > 0, attributedText.length > 0 else { return false }
+        let storage = NSTextContentStorage()
+        storage.attributedString = attributedText
+        let layoutManager = NSTextLayoutManager()
+        storage.addTextLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: width,
+                                                     height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layoutManager.textContainer = container
+        var lines = 0
+        layoutManager.enumerateTextLayoutFragments(from: layoutManager.documentRange.location,
+                                                   options: [.ensuresLayout]) { fragment in
+            lines += fragment.textLineFragments.count
+            return lines <= limit
+        }
+        return lines > limit
     }
 }
 
@@ -48,11 +160,15 @@ private struct RichTextTextView: UIViewRepresentable {
     let textStyle: UIFont.TextStyle
     let textColor: UIColor
     let lineLimit: Int?
+    let truncationLimit: Int?
     let images: [URL: UIImage]
+    let dynamicTypeSize: DynamicTypeSize
+    let colorScheme: ColorScheme
     let onOpen: (RichTextContent.Destination) -> Void
     let onTap: (() -> Void)?
+    let onTruncatedChange: ((Bool) -> Void)?
 
-    func makeUIView(context: Context) -> RichTextUITextView {
+    func makeUIView(context: Context) -> UITextView {
         let storage = NSTextContentStorage()
         let layoutManager = NSTextLayoutManager()
         storage.addTextLayoutManager(layoutManager)
@@ -61,7 +177,7 @@ private struct RichTextTextView: UIViewRepresentable {
         container.lineBreakMode = .byTruncatingTail
         layoutManager.textContainer = container
 
-        let textView = RichTextUITextView(frame: .zero, textContainer: container)
+        let textView = UITextView(frame: .zero, textContainer: container)
         textView.isEditable = false
         textView.isSelectable = true
         textView.isScrollEnabled = false
@@ -77,48 +193,155 @@ private struct RichTextTextView: UIViewRepresentable {
         return textView
     }
 
-    func updateUIView(_ textView: RichTextUITextView, context: Context) {
-        context.coordinator.onOpen = onOpen
-        context.coordinator.onTap = onTap
-        context.coordinator.destinations = content.links.map(\.destination)
-        textView.textContainer.maximumNumberOfLines = lineLimit ?? 0
+    func updateUIView(_ textView: UITextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onOpen = onOpen
+        coordinator.onTap = onTap
+        coordinator.onTruncatedChange = onTruncatedChange
+        coordinator.links = content.links
+
+        let maximumLines = lineLimit ?? 0
+        if textView.textContainer.maximumNumberOfLines != maximumLines {
+            textView.textContainer.maximumNumberOfLines = maximumLines
+            coordinator.cachedSize = nil
+        }
+        let accessibilityText = content.accessibilityText
+        if textView.accessibilityValue != accessibilityText {
+            textView.accessibilityValue = accessibilityText
+        }
+
+        let font = UIFont.preferredFont(forTextStyle: textStyle)
+        let key = Coordinator.RenderKey(content: content, textStyle: textStyle,
+                                        fontPointSize: font.pointSize,
+                                        textColor: textColor, linkColor: textView.tintColor,
+                                        colorScheme: colorScheme,
+                                        imageSignature: imageSignature)
+        guard coordinator.renderKey != key else {
+            coordinator.reportTruncationIfNeeded(width: coordinator.lastWidth,
+                                                 limit: truncationLimit)
+            return
+        }
+        let attributedText = Self.makeAttributedString(content: content, font: font,
+                                                       textColor: textColor,
+                                                       linkColor: textView.tintColor,
+                                                       images: images)
+        coordinator.renderKey = key
+        coordinator.attributedText = attributedText
+        coordinator.invalidateCachedLayout()
         textView.linkTextAttributes = [.foregroundColor: textView.tintColor as Any]
-        textView.attributedText = Self.makeAttributedString(content: content, textStyle: textStyle,
-                                                            textColor: textColor,
-                                                            linkColor: textView.tintColor,
-                                                            images: images)
+        textView.attributedText = attributedText
+        coordinator.reportTruncationIfNeeded(width: coordinator.lastWidth,
+                                             limit: truncationLimit)
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView textView: RichTextUITextView,
+    private var imageSignature: [Coordinator.ImageSignature] {
+        content.attachments.compactMap { attachment in
+            images[attachment.imageURL].map {
+                Coordinator.ImageSignature(url: attachment.imageURL,
+                                           width: $0.size.width, height: $0.size.height,
+                                           scale: $0.scale)
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView textView: UITextView,
                       context: Context) -> CGSize? {
-        let width = proposal.width ?? UIView.layoutFittingExpandedSize.width
-        return textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let coordinator = context.coordinator
+        if coordinator.renderKey == nil {
+            updateUIView(textView, context: context)
+        }
+        let width = proposal.width ?? textView.bounds.width
+        guard width > 0 else { return nil }
+        coordinator.lastWidth = width
+        coordinator.reportTruncationIfNeeded(width: width, limit: truncationLimit)
+
+        let sizeKey = Coordinator.SizeKey(renderKey: coordinator.renderKey,
+                                          width: width, lineLimit: lineLimit)
+        if coordinator.cachedSizeKey == sizeKey, let cachedSize = coordinator.cachedSize {
+            return cachedSize
+        }
+        let size = textView.sizeThatFits(CGSize(width: width,
+                                                height: .greatestFiniteMagnitude))
+        coordinator.cachedSizeKey = sizeKey
+        coordinator.cachedSize = size
+        return size
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+        struct ImageSignature: Equatable {
+            let url: URL
+            let width: CGFloat
+            let height: CGFloat
+            let scale: CGFloat
+        }
+
+        struct RenderKey: Equatable {
+            let content: RichTextContent
+            let textStyle: UIFont.TextStyle
+            let fontPointSize: CGFloat
+            let textColor: UIColor
+            let linkColor: UIColor
+            let colorScheme: ColorScheme
+            let imageSignature: [ImageSignature]
+        }
+
+        struct SizeKey: Equatable {
+            let renderKey: RenderKey?
+            let width: CGFloat
+            let lineLimit: Int?
+        }
+
+        private struct TruncationKey: Equatable {
+            let renderKey: RenderKey?
+            let width: CGFloat
+            let limit: Int
+        }
+
         var onOpen: (RichTextContent.Destination) -> Void = { _ in }
         var onTap: (() -> Void)?
-        var destinations: [RichTextContent.Destination] = []
+        var onTruncatedChange: ((Bool) -> Void)?
+        var links: [RichTextContent.Link] = []
+        var renderKey: RenderKey?
+        var attributedText: NSAttributedString?
+        var lastWidth: CGFloat = 0
+        var cachedSizeKey: SizeKey?
+        var cachedSize: CGSize?
+        private var truncationKey: TruncationKey?
+        private var reportedTruncated: Bool?
 
-        func textView(_ textView: UITextView, shouldInteractWith URL: URL,
-                      in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
-            if URL.scheme == "strix-rich", let index = Int(URL.host ?? ""),
-               destinations.indices.contains(index) {
-                onOpen(destinations[index])
-            }
-            return false
+        func invalidateCachedLayout() {
+            cachedSize = nil
+            cachedSizeKey = nil
+            truncationKey = nil
+        }
+
+        func reportTruncationIfNeeded(width: CGFloat, limit: Int?) {
+            guard let limit, width > 0, let attributedText,
+                  onTruncatedChange != nil else { return }
+            let key = TruncationKey(renderKey: renderKey, width: width, limit: limit)
+            guard truncationKey != key else { return }
+            truncationKey = key
+            let truncated = RichTextView.exceedsLineLimit(attributedText,
+                                                          width: width, limit: limit)
+            guard reportedTruncated != truncated else { return }
+            reportedTruncated = truncated
+            let callback = onTruncatedChange
+            DispatchQueue.main.async { callback?(truncated) }
         }
 
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
                       defaultAction: UIAction) -> UIAction? {
-            if case .link(let url) = textItem.content, url.scheme == "strix-rich",
-               let index = Int(url.host ?? ""), destinations.indices.contains(index) {
-                let destination = destinations[index]
-                return UIAction { [weak self] _ in self?.onOpen(destination) }
-            }
-            return nil
+            // .link には本当の URL を入れ、行き先は属性の番号から引く
+            let range = textItem.range
+            guard range.location >= 0, range.location < textView.attributedText.length,
+                  let index = textView.attributedText.attribute(
+                      RichTextTextView.destinationKey, at: range.location,
+                      effectiveRange: nil) as? Int,
+                  links.indices.contains(index) else { return nil }
+            let destination = links[index].destination
+            return UIAction { [weak self] _ in self?.onOpen(destination) }
         }
 
         @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
@@ -169,15 +392,20 @@ private struct RichTextTextView: UIViewRepresentable {
 
     /// 本文へリンクと絵文字の画像を付けた文字列を作る。
     /// 画像がまだ無い絵文字は、代わりの文字のまま出す。
-    static func makeAttributedString(content: RichTextContent, textStyle: UIFont.TextStyle,
+    static func makeAttributedString(content: RichTextContent, font: UIFont,
                                      textColor: UIColor, linkColor: UIColor,
                                      images: [URL: UIImage]) -> NSAttributedString {
-        let font = UIFont.preferredFont(forTextStyle: textStyle)
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.minimumLineHeight = font.lineHeight
         let result = NSMutableAttributedString()
         let nsText = content.text as NSString
         var cursor = 0
+
+        func linkAttributes(_ linkIndex: Int) -> [NSAttributedString.Key: Any] {
+            [.foregroundColor: linkColor,
+             .link: content.links[linkIndex].destination.url,
+             destinationKey: linkIndex]
+        }
 
         func appendText(from start: Int, to end: Int) {
             guard end > start else { return }
@@ -196,9 +424,7 @@ private struct RichTextTextView: UIViewRepresentable {
                     attributes: [.font: font, .foregroundColor: textColor,
                                  .paragraphStyle: paragraphStyle])
                 if let linkIndex {
-                    segment.addAttributes([.foregroundColor: linkColor,
-                                           .link: URL(string: "strix-rich://\(linkIndex)")!,
-                                           destinationKey: linkIndex],
+                    segment.addAttributes(linkAttributes(linkIndex),
                                           range: NSRange(location: 0, length: segment.length))
                 }
                 result.append(segment)
@@ -217,19 +443,14 @@ private struct RichTextTextView: UIViewRepresentable {
                 let textAttachment = NSTextAttachment()
                 textAttachment.image = image
                 textAttachment.accessibilityLabel = attachment.label
-                // 行の高さが跳ねないよう、文字の高さに収める
-                let layoutHeight = attachment.layoutHeight ?? 16
-                let layoutWidth = attachment.layoutWidth ?? layoutHeight
-                let height = min(layoutHeight * font.pointSize / 14, font.lineHeight)
-                let width = layoutHeight > 0 ? height * layoutWidth / layoutHeight : height
-                textAttachment.bounds = CGRect(x: 0, y: (font.capHeight - height) / 2,
-                                               width: width, height: height)
+                let size = RichTextView.displaySize(for: attachment, font: font)
+                textAttachment.bounds = CGRect(x: 0, y: (font.capHeight - size.height) / 2,
+                                               width: size.width, height: size.height)
                 let segment = NSMutableAttributedString(attachment: textAttachment)
                 segment.addAttributes([.font: font, .paragraphStyle: paragraphStyle],
                                       range: NSRange(location: 0, length: segment.length))
                 if let linkIndex {
-                    segment.addAttributes([.link: URL(string: "strix-rich://\(linkIndex)")!,
-                                           destinationKey: linkIndex],
+                    segment.addAttributes(linkAttributes(linkIndex),
                                           range: NSRange(location: 0, length: segment.length))
                 }
                 result.append(segment)
@@ -239,53 +460,6 @@ private struct RichTextTextView: UIViewRepresentable {
             cursor = start + attachment.range.length
         }
         appendText(from: cursor, to: nsText.length)
-        return result
-    }
-}
-
-/// 絵文字の画像にも読み上げ要素を付ける（UITextView は添付画像を要素にしないため）
-final class RichTextUITextView: UITextView {
-    override var accessibilityElements: [Any]? {
-        get {
-            var elements = super.accessibilityElements ?? []
-            elements.append(contentsOf: emojiAccessibilityElements())
-            return elements
-        }
-        set { super.accessibilityElements = newValue }
-    }
-
-    private func emojiAccessibilityElements() -> [UIAccessibilityElement] {
-        guard let layoutManager = textLayoutManager,
-              let storage = layoutManager.textContentManager as? NSTextContentStorage,
-              attributedText.length > 0 else { return [] }
-        layoutManager.ensureLayout(for: layoutManager.documentRange)
-        var result: [UIAccessibilityElement] = []
-        attributedText.enumerateAttribute(.attachment,
-                                          in: NSRange(location: 0, length: attributedText.length)) { value, range, _ in
-            guard let attachment = value as? NSTextAttachment,
-                  let label = attachment.accessibilityLabel,
-                  let location = storage.location(layoutManager.documentRange.location,
-                                                  offsetBy: range.location),
-                  let fragment = layoutManager.textLayoutFragment(for: location) else { return }
-            for line in fragment.textLineFragments {
-                let elementStart = storage.offset(from: layoutManager.documentRange.location,
-                                                  to: fragment.rangeInElement.location)
-                let lineStart = elementStart + line.characterRange.location
-                let lineEnd = lineStart + line.characterRange.length
-                guard range.location >= lineStart, range.location < lineEnd else { continue }
-                let x = line.locationForCharacter(at: range.location - lineStart).x
-                    + fragment.layoutFragmentFrame.origin.x
-                let y = fragment.layoutFragmentFrame.origin.y + line.typographicBounds.origin.y
-                let rect = CGRect(x: x, y: y,
-                                  width: max(attachment.bounds.width, 1),
-                                  height: line.typographicBounds.height)
-                let element = UIAccessibilityElement(accessibilityContainer: self)
-                element.accessibilityLabel = label
-                element.accessibilityTraits = .image
-                element.accessibilityFrame = convert(rect, to: nil)
-                result.append(element)
-            }
-        }
         return result
     }
 }

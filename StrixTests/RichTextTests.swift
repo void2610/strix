@@ -213,4 +213,65 @@ struct RichTextContentTests {
         #expect(desc?.text == "01:30 章")
         #expect(desc?.links.first?.destination == .video(id: "CfCDbu3vf2o", startSeconds: 90))
     }
+
+    /// 長押しのコピーで使う本当の URL
+    @Test func destinationURL() {
+        #expect(RichTextContent.Destination.video(id: "CfCDbu3vf2o", startSeconds: 90).url
+            == URL(string: "https://www.youtube.com/watch?v=CfCDbu3vf2o&t=90")!)
+        #expect(RichTextContent.Destination.video(id: "CfCDbu3vf2o", startSeconds: nil).url
+            == URL(string: "https://www.youtube.com/watch?v=CfCDbu3vf2o")!)
+        #expect(RichTextContent.Destination.channel(id: "UCtest").url
+            == URL(string: "https://www.youtube.com/channel/UCtest")!)
+        #expect(RichTextContent.Destination.url(URL(string: "https://note.com/think_mp4")!).url
+            == URL(string: "https://note.com/think_mp4")!)
+    }
+
+    /// 絵文字画像の URL の大きさ指定を表示に必要な画素数以上へ替える
+    @Test func upscaledEmojiImageURL() {
+        let base = "https://yt3.googleusercontent.com/emoji"
+        #expect(RichTextView.upscaledImageURL(
+            URL(string: base + "=s16-w24-h24-c-k-nd")!,
+            targetPixelSize: CGSize(width: 64, height: 64))
+            == URL(string: base + "=s64-w64-h64-c-k-nd")!)
+        #expect(RichTextView.upscaledImageURL(
+            URL(string: base + "=w24-h24")!,
+            targetPixelSize: CGSize(width: 48, height: 72))
+            == URL(string: base + "=w48-h72")!)
+        #expect(RichTextView.upscaledImageURL(
+            URL(string: base + "=s48")!,
+            targetPixelSize: CGSize(width: 64, height: 64))
+            == URL(string: base + "=s64")!)
+        // もう十分大きいものは小さくしない
+        #expect(RichTextView.upscaledImageURL(
+            URL(string: base + "=s128-w128-h128")!,
+            targetPixelSize: CGSize(width: 64, height: 64))
+            == URL(string: base + "=s128-w128-h128")!)
+        // 形が違う URL はそのまま
+        let png = URL(string: "https://www.gstatic.com/youtube/img/watch/yt_favicon_ringo2.png")!
+        #expect(RichTextView.upscaledImageURL(png, targetPixelSize: CGSize(width: 64, height: 64)) == png)
+        let nested = URL(string: "https://example.com/=s16-w24-h24/image.png")!
+        #expect(RichTextView.upscaledImageURL(nested, targetPixelSize: CGSize(width: 64, height: 64)) == nested)
+    }
+
+    /// 続きを読むの判定は本体と同じ属性付き文字列から1回で出す
+    @Test func exceedsLineLimit() {
+        let font = UIFont.preferredFont(forTextStyle: .subheadline)
+        func text(_ lines: Int) -> NSAttributedString {
+            NSAttributedString(string: Array(repeating: "あ", count: lines).joined(separator: "\n"),
+                               attributes: [.font: font])
+        }
+        #expect(!RichTextView.exceedsLineLimit(text(4), width: 200, limit: 4))
+        #expect(RichTextView.exceedsLineLimit(text(5), width: 200, limit: 4))
+    }
+
+    /// 長さ0の絵文字も読み上げ本文に名前が入る
+    @Test func accessibilityTextIncludesZeroLengthAttachment() {
+        let content = RichTextContent(
+            text: "動画",
+            attachments: [RichTextContent.Attachment(
+                range: NSRange(location: 0, length: 0),
+                imageURL: URL(string: "https://example.com/icon.png")!,
+                label: "YouTube", layoutWidth: 14, layoutHeight: 10)])
+        #expect(content.accessibilityText == "YouTube動画")
+    }
 }

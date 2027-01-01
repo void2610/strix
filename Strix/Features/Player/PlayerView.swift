@@ -560,8 +560,8 @@ struct PlayerView: View {
     // MARK: - コメント
 
     /// コメント展開バー（公式クライアント風）。タップでシートを開く。
-    @ViewBuilder
     private var commentsSection: some View {
+        Group {
             if vm.isLoadingComments {
                 // ローディング中は薄いプレースホルダー
                 HStack {
@@ -635,6 +635,7 @@ struct PlayerView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
             }
+        }
     }
 
     /// コメント全件表示シート
@@ -882,18 +883,10 @@ private struct ExpandableCommentText: View {
         VStack(alignment: .leading, spacing: 2) {
             RichTextView(content: content, textStyle: textStyle,
                          lineLimit: expanded ? nil : collapsedLimit,
-                         onOpen: onOpen, onTap: toggleExpanded)
+                         truncationLimit: collapsedLimit,
+                         onOpen: onOpen, onTap: toggleExpanded,
+                         onTruncatedChange: { truncated = $0 })
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    ZStack {
-                        heightProbe(lineLimit: collapsedLimit, isFull: false)
-                        heightProbe(lineLimit: nil, isFull: true)
-                    }
-                    .hidden()
-                }
-                .onPreferenceChange(CommentHeightKey.self) { heights in
-                    truncated = (heights[true] ?? 0) > (heights[false] ?? 0) + 1
-                }
 
             if truncated {
                 Text(expanded ? "閉じる" : "続きを読む")
@@ -910,22 +903,6 @@ private struct ExpandableCommentText: View {
     private func toggleExpanded() {
         guard truncated else { return }
         withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-    }
-
-    private func heightProbe(lineLimit: Int?, isFull: Bool) -> some View {
-        RichTextView(content: content, textStyle: textStyle, lineLimit: lineLimit)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(GeometryReader { geo in
-                Color.clear.preference(key: CommentHeightKey.self, value: [isFull: geo.size.height])
-            })
-    }
-}
-
-private struct CommentHeightKey: PreferenceKey {
-    static let defaultValue: [Bool: CGFloat] = [:]
-    static func reduce(value: inout [Bool: CGFloat], nextValue: () -> [Bool: CGFloat]) {
-        value.merge(nextValue()) { _, new in new }
     }
 }
 
