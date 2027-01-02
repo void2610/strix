@@ -48,6 +48,13 @@ struct RichTextContent: Equatable, Hashable {
         let layoutHeight: Double?
     }
 
+    /// コメント欄の customEmojis にある、短縮名と絵文字画像の対応
+    struct CustomEmoji: Equatable, Hashable {
+        let shortcut: String
+        let imageURL: URL
+        let label: String?
+    }
+
     let text: String
     let links: [Link]
     let attachments: [Attachment]
@@ -62,7 +69,8 @@ struct RichTextContent: Equatable, Hashable {
 
     /// Innertube の attributed text（content + commandRuns + attachmentRuns）から作る。
     /// 範囲が壊れている run は捨て、本文は必ず残す。
-    init?(attributed dict: [String: Any]) {
+    /// attachmentRuns が無い応答では、customEmojis の短縮名を本文から探して絵文字にする。
+    init?(attributed dict: [String: Any], customEmojis: [CustomEmoji] = []) {
         guard let text = dict["content"] as? String else { return nil }
         self.text = text
         let nsText = text as NSString
@@ -86,7 +94,55 @@ struct RichTextContent: Equatable, Hashable {
                   }) else { continue }
             attachments.append(attachment)
         }
+        if attachments.isEmpty {
+            attachments = Self.attachments(fromShortcutsIn: nsText, customEmojis: customEmojis)
+        }
         self.attachments = attachments.sorted { $0.range.location < $1.range.location }
+    }
+
+    /// 本文中の短縮名（例: :_thinkKansya:）を customEmojis の画像へ置き換えるための添付を作る。
+    /// 長い短縮名を先に採り、重なる候補は捨てる。
+    private static func attachments(fromShortcutsIn nsText: NSString,
+                                    customEmojis: [CustomEmoji]) -> [Attachment] {
+        var candidates: [Attachment] = []
+        for emoji in customEmojis where emoji.shortcut.count >= 3 {
+            var searchRange = NSRange(location: 0, length: nsText.length)
+            while searchRange.length > 0 {
+                let found = nsText.range(of: emoji.shortcut, options: [], range: searchRange)
+                guard found.location != NSNotFound else { break }
+                candidates.append(Attachment(
+                    range: found,
+                    imageURL: emoji.imageURL,
+                    label: emoji.label ?? emoji.shortcut
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "_")),
+                    layoutWidth: 16,
+                    layoutHeight: 16
+                ))
+                let next = found.location + found.length
+                searchRange = NSRange(location: next, length: nsText.length - next)
+            }
+        }
+        var accepted: [Attachment] = []
+        for candidate in candidates.sorted(by: {
+            $0.range.location != $1.range.location
+                ? $0.range.location < $1.range.location
+                : $0.range.length > $1.range.length
+        }) where !accepted.contains(where: {
+            NSIntersectionRange($0.range, candidate.range).length > 0
+        }) {
+            accepted.append(candidate)
+        }
+        return accepted
+    }
+
+    /// 画像 URL の文字列を検証する。// 始まりは https として読む。
+    static func imageURL(from string: String) -> URL? {
+        let normalized = string.hasPrefix("//") ? "https:" + string : string
+        guard let url = URL(string: normalized),
+              url.scheme == "https" || url.scheme == "http",
+              let host = url.host, !host.isEmpty else { return nil }
+        return url
     }
 
     /// 絵文字の代わりの文字を名前へ置き換えた、読み上げ用の本文
@@ -270,8 +326,7 @@ struct RichTextContent: Equatable, Hashable {
               let sources = image["sources"] as? [[String: Any]] else { return nil }
         let candidates = sources.compactMap { source -> (url: URL, width: Double)? in
             guard let urlString = source["url"] as? String,
-                  let url = URL(string: urlString),
-                  url.scheme == "https" || url.scheme == "http" else { return nil }
+                  let url = Self.imageURL(from: urlString) else { return nil }
             return (url, (source["width"] as? NSNumber)?.doubleValue ?? 0)
         }
         guard let best = candidates.max(by: { $0.width < $1.width }) else { return nil }

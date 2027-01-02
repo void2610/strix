@@ -25,7 +25,6 @@ struct RichTextView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
     @State private var images: [URL: UIImage] = [:]
-    @State private var attemptedPixelHeights: [URL: Int] = [:]
 
     private struct LoadTaskID: Hashable {
         let content: RichTextContent
@@ -65,33 +64,25 @@ struct RichTextView: View {
         let needed = targets.filter { url, target in
             let loadedHeight = images[url].map { $0.size.height * $0.scale } ?? 0
             return loadedHeight < target.height
-                && (attemptedPixelHeights[url] ?? 0) < Int(target.height)
         }
         guard !needed.isEmpty else { return }
 
-        // 全部そろってから一度に入れ替え、行の組み直しを繰り返さない
-        let loaded = await withTaskGroup(of: (URL, Int, UIImage?).self) { group in
-            for (url, target) in needed {
-                group.addTask {
-                    let upscaled = Self.upscaledImageURL(url, targetPixelSize: target)
-                    if upscaled != url,
-                       let image = try? await ImagePipeline.shared.image(for: upscaled) {
-                        return (url, Int(target.height), image)
-                    }
-                    let image = try? await ImagePipeline.shared.image(for: url)
-                    return (url, Int(target.height), image)
-                }
-            }
-            var results: [(URL, Int, UIImage?)] = []
-            for await result in group { results.append(result) }
-            return results
+        // 取れたものから出し、失敗した分だけ時間をおいて取り直す
+        await RichTextImageLoader.load(
+            targets: needed.map { (url: $0.key, targetPixelSize: $0.value) },
+            fetch: { url, target in await Self.fetchImage(url: url, targetPixelSize: target) },
+            onLoad: { url, image in images[url] = image }
+        )
+    }
+
+    /// 大きさを替えた URL で取り、だめなら元の URL で取る
+    private static func fetchImage(url: URL, targetPixelSize: CGSize) async -> UIImage? {
+        let upscaled = upscaledImageURL(url, targetPixelSize: targetPixelSize)
+        if upscaled != url,
+           let image = try? await ImagePipeline.shared.image(for: upscaled) {
+            return image
         }
-        guard !Task.isCancelled else { return }
-        for (url, targetHeight, image) in loaded {
-            attemptedPixelHeights[url] = max(attemptedPixelHeights[url] ?? 0, targetHeight)
-            // 失敗時は代わりの文字（例: :_thinkKansya:）を出し続ける
-            if let image { images[url] = image }
-        }
+        return try? await ImagePipeline.shared.image(for: url)
     }
 
     /// 絵文字の表示の大きさ（pt）。行の高さが跳ねないよう文字の高さに収める
@@ -259,6 +250,41 @@ struct RichTextView: View {
         let rects = textView.selectionRects(for: linkRange).map(\.rect)
             .filter { !$0.isEmpty && $0.width.isFinite && $0.height.isFinite }
         return rects.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
+    }
+}
+
+/// 絵文字画像の取得。1つの遅れや失敗で全部を待たせないよう、取れたものから渡し、
+/// 失敗した分だけ時間をおいて数回取り直す。途中で取り消されても、渡し済みは残る。
+enum RichTextImageLoader {
+    static func load(targets: [(url: URL, targetPixelSize: CGSize)],
+                     retryDelays: [Duration] = [.seconds(1), .seconds(3)],
+                     fetch: @escaping @Sendable (URL, CGSize) async -> UIImage?,
+                     onLoad: @escaping @MainActor (URL, UIImage) -> Void) async {
+        var remaining = targets
+        for attempt in 0...retryDelays.count {
+            if attempt > 0 {
+                try? await Task.sleep(for: retryDelays[attempt - 1])
+                if Task.isCancelled { return }
+            }
+            var failed: [(url: URL, targetPixelSize: CGSize)] = []
+            await withTaskGroup(of: (URL, CGSize, UIImage?).self) { group in
+                for target in remaining {
+                    group.addTask {
+                        (target.url, target.targetPixelSize,
+                         await fetch(target.url, target.targetPixelSize))
+                    }
+                }
+                for await (url, targetPixelSize, image) in group {
+                    if let image {
+                        await onLoad(url, image)
+                    } else {
+                        failed.append((url: url, targetPixelSize: targetPixelSize))
+                    }
+                }
+            }
+            remaining = failed
+            if remaining.isEmpty || Task.isCancelled { return }
+        }
     }
 }
 

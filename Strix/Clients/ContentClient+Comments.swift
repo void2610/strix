@@ -63,6 +63,8 @@ extension ContentClient {
     static func parseComments(from json: Any) -> (comments: [CommentItem], continuation: String?) {
         guard let dict = json as? [String: Any] else { return ([], nil) }
 
+        let customEmojis = extractCustomEmojis(from: dict)
+
         // commentThreadRenderer からトップレベル commentId と返信 continuation を取得
         var threads: [CommentThread] = []
         collectCommentThreads(in: dict, threads: &threads)
@@ -75,7 +77,7 @@ extension ContentClient {
             for mutation in mutations {
                 guard let payload = mutation["payload"] as? [String: Any],
                       let cep = payload["commentEntityPayload"] as? [String: Any],
-                      let item = parseCommentEntityPayload(cep) else { continue }
+                      let item = parseCommentEntityPayload(cep, customEmojis: customEmojis) else { continue }
                 payloadMap[item.id] = item
             }
         }
@@ -113,6 +115,8 @@ extension ContentClient {
     static func parseReplies(from json: Any) -> (comments: [CommentItem], continuation: String?) {
         guard let dict = json as? [String: Any] else { return ([], nil) }
 
+        let customEmojis = extractCustomEmojis(from: dict)
+
         // 返信の commentId を収集（commentRenderer から取得）
         var replyIds: [String] = []
         collectReplyIds(in: dict, ids: &replyIds)
@@ -125,7 +129,7 @@ extension ContentClient {
             for mutation in mutations {
                 guard let payload = mutation["payload"] as? [String: Any],
                       let cep = payload["commentEntityPayload"] as? [String: Any],
-                      let item = parseCommentEntityPayload(cep) else { continue }
+                      let item = parseCommentEntityPayload(cep, customEmojis: customEmojis) else { continue }
                 payloadMap[item.id] = item
             }
         }
@@ -210,8 +214,51 @@ extension ContentClient {
         }
     }
 
+    /// commentsHeaderRenderer の customEmojis から短縮名と絵文字画像の対応を集める。
+    /// attachmentRuns が無い応答でも本文の短縮名から絵文字を出せるようにするため。
+    static func extractCustomEmojis(from json: Any) -> [RichTextContent.CustomEmoji] {
+        guard let list = findCustomEmojis(in: json) else { return [] }
+        var result: [RichTextContent.CustomEmoji] = []
+        for entry in list {
+            guard let shortcuts = entry["shortcuts"] as? [String],
+                  let image = entry["image"] as? [String: Any] else { continue }
+            let thumbnails = (image["thumbnails"] as? [[String: Any]])
+                ?? (image["sources"] as? [[String: Any]]) ?? []
+            let candidates = thumbnails.compactMap { thumb -> (url: URL, width: Double)? in
+                guard let urlString = thumb["url"] as? String,
+                      let url = RichTextContent.imageURL(from: urlString) else { return nil }
+                return (url, (thumb["width"] as? NSNumber)?.doubleValue ?? 0)
+            }
+            guard let best = candidates.max(by: { $0.width < $1.width }) else { continue }
+            let label = ((image["accessibility"] as? [String: Any])?["accessibilityData"]
+                as? [String: Any])?["label"] as? String
+            for shortcut in shortcuts where shortcut.hasPrefix(":") && shortcut.hasSuffix(":") {
+                result.append(RichTextContent.CustomEmoji(
+                    shortcut: shortcut, imageURL: best.url, label: label))
+            }
+        }
+        return result
+    }
+
+    private static func findCustomEmojis(in json: Any) -> [[String: Any]]? {
+        if let dict = json as? [String: Any] {
+            if let list = dict["customEmojis"] as? [[String: Any]], !list.isEmpty {
+                return list
+            }
+            for (_, v) in dict {
+                if let list = findCustomEmojis(in: v) { return list }
+            }
+        } else if let array = json as? [Any] {
+            for item in array {
+                if let list = findCustomEmojis(in: item) { return list }
+            }
+        }
+        return nil
+    }
+
     /// commentEntityPayload から CommentItem をパースする（新形式）。
-    private static func parseCommentEntityPayload(_ cep: [String: Any]) -> CommentItem? {
+    private static func parseCommentEntityPayload(_ cep: [String: Any],
+                                                  customEmojis: [RichTextContent.CustomEmoji]) -> CommentItem? {
         let properties = cep["properties"] as? [String: Any] ?? [:]
         let author = cep["author"] as? [String: Any] ?? [:]
         let toolbar = cep["toolbar"] as? [String: Any] ?? [:]
@@ -220,7 +267,7 @@ extension ContentClient {
 
         // コメント本文（リンクとカスタム絵文字を含む）
         guard let contentDict = properties["content"] as? [String: Any],
-              let content = RichTextContent(attributed: contentDict),
+              let content = RichTextContent(attributed: contentDict, customEmojis: customEmojis),
               !content.isEmpty else { return nil }
 
         // 著者名

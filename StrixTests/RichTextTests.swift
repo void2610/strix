@@ -470,4 +470,164 @@ struct RichTextContentTests {
                 label: "YouTube", layoutWidth: 14, layoutHeight: 10)])
         #expect(content.accessibilityText == "YouTube動画")
     }
+
+    /// attachmentRuns が無い応答でも、customEmojis の短縮名から絵文字を出す
+    @Test func customEmojiShortcutFallback() {
+        let url = URL(string: "https://yt3.googleusercontent.com/emoji=w48-h48-c-k-nd")!
+        let emojis = [
+            RichTextContent.CustomEmoji(shortcut: ":_channelKansya:", imageURL: url, label: "channelKansya"),
+            RichTextContent.CustomEmoji(shortcut: ":channelKansya:", imageURL: url, label: "channelKansya")
+        ]
+        let content = RichTextContent(attributed: [
+            "content": ":_channelKansya:ありがとう:_channelKansya:"
+        ], customEmojis: emojis)
+        #expect(content?.attachments.count == 2)
+        #expect(content?.attachments.first?.range == NSRange(location: 0, length: 16))
+        #expect(content?.attachments.last?.range == NSRange(location: 21, length: 16))
+        #expect(content?.attachments.first?.imageURL == url)
+        #expect(content?.accessibilityText == "channelKansyaありがとうchannelKansya")
+
+        // attachmentRuns がある応答では二重にしない
+        let withRuns = RichTextContent(attributed: [
+            "content": ":_channelKansya:ありがとう",
+            "attachmentRuns": [attachmentRun(start: 0, length: 16, label: "channelKansya")]
+        ], customEmojis: emojis)
+        #expect(withRuns?.attachments.count == 1)
+
+        // 対応に無い短縮名は文字のまま残す
+        let unknown = RichTextContent(attributed: [
+            "content": ":_unknown:です"
+        ], customEmojis: emojis)
+        #expect(unknown?.attachments.isEmpty == true)
+    }
+
+    /// コメント応答の customEmojis を読み、attachmentRuns なしでも絵文字が付く
+    @Test func parseCommentsCustomEmojiFallback() {
+        let json: [String: Any] = [
+            "onResponseReceivedEndpoints": [[
+                "reloadContinuationItemsCommand": ["continuationItems": [[
+                    "commentsHeaderRenderer": ["customEmojis": [[
+                        "shortcuts": [":_channelKansya:", ":channelKansya:"],
+                        "image": [
+                            "thumbnails": [
+                                ["url": "https://yt3.googleusercontent.com/emoji=w24-h24-c-k-nd", "width": 24, "height": 24],
+                                ["url": "https://yt3.googleusercontent.com/emoji=w48-h48-c-k-nd", "width": 48, "height": 48]
+                            ],
+                            "accessibility": ["accessibilityData": ["label": "channelKansya"]]
+                        ]
+                    ]]]
+                ]]]
+            ]],
+            "frameworkUpdates": ["entityBatchUpdate": ["mutations": [
+                ["payload": ["commentEntityPayload": [
+                    "properties": [
+                        "commentId": "c1",
+                        "content": ["content": ":_channelKansya:ありがとう"],
+                        "publishedTime": "1日前"
+                    ],
+                    "author": ["displayName": "@channel"],
+                    "toolbar": ["replyCount": "0"]
+                ]]]
+            ]]]
+        ]
+        let (comments, _) = ContentClient.parseComments(from: json)
+        #expect(comments.first?.content.attachments.count == 1)
+        #expect(comments.first?.content.attachments.first?.imageURL.absoluteString
+            == "https://yt3.googleusercontent.com/emoji=w48-h48-c-k-nd")
+        #expect(comments.first?.content.attachments.first?.label == "channelKansya")
+    }
+
+    /// // 始まりの画像 URL は https として読む
+    @Test func protocolRelativeImageURL() {
+        let content = RichTextContent(attributed: [
+            "content": ":_emoji:",
+            "attachmentRuns": [attachmentRun(
+                start: 0, length: 8, label: "emoji",
+                url: "//yt3.googleusercontent.com/emoji=s16-w24-h24-c-k-nd")]
+        ])
+        #expect(content?.attachments.first?.imageURL.absoluteString
+            == "https://yt3.googleusercontent.com/emoji=s16-w24-h24-c-k-nd")
+        #expect(RichTextContent.imageURL(from: "javascript:alert(1)") == nil)
+    }
+
+    /// 1つが遅くても、取れたものから出す
+    @MainActor @Test func imageLoaderEmitsAsLoaded() async {
+        let fast = URL(string: "https://example.com/fast.png")!
+        let slow = URL(string: "https://example.com/slow.png")!
+        let recorder = LoadRecorder()
+        await RichTextImageLoader.load(
+            targets: [(url: fast, targetPixelSize: CGSize(width: 52, height: 52)),
+                      (url: slow, targetPixelSize: CGSize(width: 52, height: 52))],
+            retryDelays: [],
+            fetch: { url, _ in
+                if url == slow { try? await Task.sleep(for: .milliseconds(300)) }
+                return Self.testImage
+            },
+            onLoad: { url, _ in recorder.record(url) }
+        )
+        #expect(recorder.loaded == [fast, slow])
+    }
+
+    /// 失敗した分だけ時間をおいて取り直し、成功した分は取り直さない
+    @MainActor @Test func imageLoaderRetriesOnlyFailures() async {
+        let ok = URL(string: "https://example.com/ok.png")!
+        let flaky = URL(string: "https://example.com/flaky.png")!
+        let counter = FetchCounter()
+        let recorder = LoadRecorder()
+        await RichTextImageLoader.load(
+            targets: [(url: ok, targetPixelSize: CGSize(width: 52, height: 52)),
+                      (url: flaky, targetPixelSize: CGSize(width: 52, height: 52))],
+            retryDelays: [.milliseconds(10), .milliseconds(10)],
+            fetch: { url, _ in
+                let attempt = await counter.next(for: url)
+                if url == flaky && attempt < 3 { return nil }
+                return Self.testImage
+            },
+            onLoad: { url, _ in recorder.record(url) }
+        )
+        #expect(await counter.count(for: ok) == 1)
+        #expect(await counter.count(for: flaky) == 3)
+        #expect(Set(recorder.loaded) == [ok, flaky])
+    }
+
+    /// 全部失敗しても回数で打ち切り、成功した分は出る
+    @MainActor @Test func imageLoaderStopsAfterRetries() async {
+        let ok = URL(string: "https://example.com/ok.png")!
+        let bad = URL(string: "https://example.com/bad.png")!
+        let counter = FetchCounter()
+        let recorder = LoadRecorder()
+        await RichTextImageLoader.load(
+            targets: [(url: ok, targetPixelSize: CGSize(width: 52, height: 52)),
+                      (url: bad, targetPixelSize: CGSize(width: 52, height: 52))],
+            retryDelays: [.milliseconds(10)],
+            fetch: { url, _ in
+                _ = await counter.next(for: url)
+                return url == ok ? Self.testImage : nil
+            },
+            onLoad: { url, _ in recorder.record(url) }
+        )
+        #expect(await counter.count(for: bad) == 2)
+        #expect(recorder.loaded == [ok])
+    }
+
+    private static var testImage: UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
+    }
+}
+
+/// 取得の回数を数える（並行に呼ばれるため actor）
+private actor FetchCounter {
+    private var counts: [URL: Int] = [:]
+    func next(for url: URL) -> Int {
+        counts[url, default: 0] += 1
+        return counts[url]!
+    }
+    func count(for url: URL) -> Int { counts[url] ?? 0 }
+}
+
+/// 出た順を記録する
+@MainActor
+private final class LoadRecorder {
+    private(set) var loaded: [URL] = []
+    func record(_ url: URL) { loaded.append(url) }
 }
